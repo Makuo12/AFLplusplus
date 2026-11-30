@@ -40,6 +40,11 @@
 #include "cmplog.h"
 #include "asanfuzz.h"
 
+/* In-process build only (afl-inproc.c): did the last run hit the hard hang
+   limit? NULL in a forkserver build. */
+u8   fuzzbiosis_last_run_hung(void) __attribute__((weak));
+void deinstr_on_hang(afl_state_t *afl); /* afl-fuzz-deinstr.c */
+
 #ifdef PROFILING
 u64 time_spent_working = 0;
 #endif
@@ -97,6 +102,15 @@ fsrv_run_result_t __attribute__((hot)) fuzz_run_target(afl_state_t      *afl,
       afl->trap_virgin_count = count;
       deinstr_note_run(afl);
     }
+  }
+
+  /* trap mode, in-process: the run was abandoned at the hard hang limit.
+     Its input is in hangs/ already; the process must restart. This sets
+     stop_soon, so every caller (fuzzing, calibration, trimming, sync,
+     dry run) unwinds and stop_fuzzing() ends in the re-exec. */
+  if (unlikely(afl->trap_mode) && fsrv == &afl->fsrv &&
+      fuzzbiosis_last_run_hung && unlikely(fuzzbiosis_last_run_hung())) {
+    deinstr_on_hang(afl);
   }
 
 #ifdef __AFL_CODE_COVERAGE

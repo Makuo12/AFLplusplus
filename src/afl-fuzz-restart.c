@@ -29,6 +29,7 @@
 static char   rs_exe_path[PATH_MAX]; /* real path of this binary     */
 static char **rs_argv;               /* original command line        */
 static u8     rs_restart;            /* re-exec at exit              */
+static time_t rs_start_time;         /* when this process started    */
 
 /* Re-execute the relinked binary. Registered once, early in main() (from
    afl_fsrv_init), so it runs after AFL++'s own exit handlers. */
@@ -65,6 +66,7 @@ void fuzzbiosis_restart_init(void) {
   if (once) { return; }
   once = 1;
 
+  rs_start_time = time(NULL);
   atexit(rs_atexit);
 
   ssize_t n = readlink("/proc/self/exe", rs_exe_path, sizeof(rs_exe_path) - 1);
@@ -102,9 +104,10 @@ const char *fuzzbiosis_exe_path(void) {
 
 /* Save the trap virgin map, arrange for the next process to restore it and
    to resume the campaign, and stop the fuzzer cleanly. The re-exec itself
-   happens in rs_atexit(). */
+   happens in rs_atexit(). de_on: carry "de-instrumentation is on" over, so
+   the new process skips the start delay. */
 
-int fuzzbiosis_request_restart(afl_state_t *afl, u32 de_edge_max) {
+static int rs_prepare(afl_state_t *afl, u32 de_edge_max, u8 de_on) {
   if (!rs_exe_path[0] || !rs_argv) {
     WARNF("fuzzbiosis: cannot restart (command line unknown)");
     return -1;
@@ -130,7 +133,7 @@ int fuzzbiosis_request_restart(afl_state_t *afl, u32 de_edge_max) {
   /* The environment survives execv(): it carries the restart state. */
   setenv("FUZZBIOSIS_TRAP_STATE", (char *)fn, 1);
   setenv("AFL_AUTORESUME", "1", 1);
-  setenv("FUZZBIOSIS_DE_ON", "1", 1);
+  if (de_on) { setenv("FUZZBIOSIS_DE_ON", "1", 1); }
   u8 tmp[32];
   snprintf((char *)tmp, sizeof(tmp), "%u", de_edge_max);
   setenv("FUZZBIOSIS_DE_EDGE_MAX", (char *)tmp, 1);
@@ -138,7 +141,63 @@ int fuzzbiosis_request_restart(afl_state_t *afl, u32 de_edge_max) {
 
   rs_restart = 1;
   afl->stop_soon = 2;
+  return 0;
+}
+
+/* Restart after a de-instrumentation. That is progress, so it also ends
+   any chain of hang restarts. */
+
+int fuzzbiosis_request_restart(afl_state_t *afl, u32 de_edge_max) {
+  if (rs_prepare(afl, de_edge_max, 1)) { return -1; }
+  unsetenv("FUZZBIOSIS_HANG_CHAIN");
   OKF("fuzzbiosis: trap state saved, restarting on the rebuilt binary...");
+  return 0;
+}
+
+/* Restart after a hang (a run abandoned at the hard limit): the process
+   state is dirty, so the campaign continues in a fresh process.
+
+   Loop guard: a hang during calibration or trimming replays an input that
+   is already in the queue, so after the restart the same entry can hang
+   again, and again. Such hangs are chained across restarts (in the
+   environment); a hang in any other stage, a de-instrumentation restart,
+   or a process that ran long enough ends the chain. */
+
+#define RS_HANG_CHAIN_MAX 3             /* replayed hangs in a row       */
+#define RS_HANG_CHAIN_RESET_S (30 * 60) /* uptime that counts as progress */
+
+int fuzzbiosis_request_hang_restart(afl_state_t *afl, u32 de_edge_max, u8 de_on) {
+  const char *stage = afl->stage_name ? (const char *)afl->stage_name : "";
+  u8 replayed = !strcmp(stage, "calibration") || !strncmp(stage, "trim", 4) ||
+                !strncmp(stage, "ptrim", 5);
+
+  char *env = getenv("FUZZBIOSIS_HANG_CHAIN");
+  u32   chain = env ? (u32)atoi(env) : 0;
+
+  if (!replayed) {
+    chain = 0;
+  } else if (time(NULL) - rs_start_time > RS_HANG_CHAIN_RESET_S) {
+    chain = 1;
+  } else {
+    chain++;
+  }
+
+  if (chain > RS_HANG_CHAIN_MAX) {
+    FATAL(
+        "fuzzbiosis: %u hangs in a row while replaying queue entries "
+        "(stage '%s'): the same entry is probably hanging on every restart. "
+        "The input is the newest file in %s/hangs/; remove the matching "
+        "entry from %s/queue/ and resume",
+        chain, stage, afl->out_dir, afl->out_dir);
+  }
+
+  if (rs_prepare(afl, de_edge_max, de_on)) { return -1; }
+
+  u8 tmp[16];
+  snprintf((char *)tmp, sizeof(tmp), "%u", chain);
+  setenv("FUZZBIOSIS_HANG_CHAIN", (char *)tmp, 1);
+
+  OKF("fuzzbiosis: hang during '%s', trap state saved, restarting...", stage);
   return 0;
 }
 

@@ -40,9 +40,12 @@
    Environment:
      AFL_DEBUG_CHILD          let the target write to stdout/stderr
 
-   Crashes and timeouts: a fatal signal raised while the target runs, or the
-   SIGALRM of the per-run timer, jumps back with siglongjmp() and the run is
-   reported as FSRV_RUN_CRASH / FSRV_RUN_TMOUT. A signal raised while the
+   Crashes, timeouts and hangs: a fatal signal raised while the target runs
+   jumps back with siglongjmp() and the run is reported as FSRV_RUN_CRASH.
+   A run longer than the timeout (-t) is allowed to finish and is reported
+   as FSRV_RUN_TMOUT. A run longer than the hang limit (trap_hang_timeout)
+   is abandoned by the SIGALRM of the per-run timer, also as FSRV_RUN_TMOUT,
+   with fuzzbiosis_last_run_hung() set. A signal raised while the
    fuzzer itself runs is not caught; it gets the default action. After a
    crash the process keeps going: if the target damaged memory or died
    holding a libc lock, the fuzzer can misbehave later.
@@ -80,6 +83,14 @@ static sigset_t              ip_base_mask; /* mask to restore after faults */
 
 static u8  ip_quiet; /* silence target output        */
 static s32 ip_saved_out = -1, ip_saved_err = -1, ip_devnull = -1;
+
+/* Two limits (trap mode):
+     exec_tmout (-t)    soft timeout: the run is allowed to finish, and is
+                        reported as FSRV_RUN_TMOUT if it took longer;
+     trap_hang_timeout  hard limit: SIGALRM abandons the run (siglongjmp)
+                        and it is reported as a hang. */
+static u32 trap_hang_timeout = 60000;
+static u8  ip_last_run_hung; /* the last run hit the hard limit */
 
 static const int ip_fault_sigs[] = {SIGSEGV, SIGBUS,  SIGILL,
                                     SIGFPE,  SIGABRT, SIGALRM};
@@ -282,36 +293,103 @@ void __attribute__((hot)) fuzzbiosis_set_input(u8 *buf, size_t len) {
   ip_input_len = len;
 }
 
+/* Monotonic milliseconds: unaffected by wall-clock changes. */
+
+static inline u64 ip_now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (u64)ts.tv_sec * 1000 + (u64)ts.tv_nsec / 1000000;
+}
+
+/* Did the last run hit the hard hang limit? For the caller that will
+   trigger de-instrumentation and a restart. */
+
+u8 fuzzbiosis_last_run_hung(void) {
+  return ip_last_run_hung;
+}
+
+/* Write the input of a run abandoned at the hard limit to hangs/. Done
+   here, not in save_if_interesting(), so every hang is saved, whichever
+   caller ran it (fuzzing, calibration, trimming, sync). Same file name as
+   AFL++'s hangs, capped by KEEP_UNIQUE_HANG. */
+
+static void ip_save_hang(afl_state_t *afl) {
+  if (afl->saved_hangs >= KEEP_UNIQUE_HANG) { return; }
+
+  u8  fn[PATH_MAX];
+  u8 *ext_dot = afl->file_extension ? (u8 *)"." : (u8 *)"";
+  u8 *ext = afl->file_extension ? afl->file_extension : (u8 *)"";
+
+#ifndef SIMPLE_FILES
+  snprintf((char *)fn, PATH_MAX, "%s/hangs/id:%06llu,%s%s%s", afl->out_dir,
+           afl->saved_hangs,
+           describe_op(afl, 0, NAME_MAX - strlen("id:000000,")), ext_dot, ext);
+#else
+  snprintf((char *)fn, PATH_MAX, "%s/hangs/id_%06llu%s%s", afl->out_dir,
+           afl->saved_hangs, ext_dot, ext);
+#endif
+
+  s32 fd = permissive_create(afl, fn);
+  if (fd >= 0) {
+    ck_write(fd, ip_input, ip_input_len, fn);
+    close(fd);
+  }
+
+  ++afl->saved_hangs;
+  ++afl->saved_tmouts; /* per-entry stats_tmouts in the main loop */
+  afl->last_hang_time = get_cur_time();
+}
+
 /* Run one input. Same bookkeeping as the forkserver version: clear the map,
    count the execution, set last_run_timed_out / last_kill_signal /
-   child_status, return OK / TMOUT / CRASH. */
+   child_status, return OK / TMOUT / CRASH.
+
+   timeout is the soft limit, checked after the run; hang_timeout is the
+   hard limit, enforced by the SIGALRM timer. Order of the verdicts:
+   hang, then crash, then soft timeout. */
 
 fsrv_run_result_t __attribute__((hot)) fuzzbiosis_run_target(
-    afl_forkserver_t *fsrv, u32 timeout) {
+    afl_forkserver_t *fsrv, u32 timeout, u32 hang_timeout) {
   static const struct itimerval disarm = {{0, 0}, {0, 0}};
-  struct itimerval arm = {{0, 0}, {timeout / 1000, (timeout % 1000) * 1000}};
 
   if (unlikely(!ip_loaded)) {
     FATAL("inproc: target run before it was loaded");
   }
+
+  /* The hard limit must stay above the soft one, or every slow run would
+     be abandoned as a hang (e.g. -t above 60 s). */
+  if (unlikely(hang_timeout <= timeout)) { hang_timeout = timeout * 2; }
+
+  struct itimerval arm = {{0, 0},
+                          {hang_timeout / 1000, (hang_timeout % 1000) * 1000}};
 
   memset(fsrv->trace_bits, 0, fsrv->map_size);
   fsrv->last_run_timed_out = 0;
   fsrv->last_kill_signal = 0;
   fsrv->child_status = 0;
   ip_fault = 0;
+  ip_last_run_hung = 0;
 
   if (ip_quiet) { ip_silence(); }
 
+  /* Taken before sigsetjmp(): a local written between sigsetjmp() and
+     siglongjmp() is indeterminate after the jump. */
+  u64 start_ms = ip_now_ms();
+
   if (!sigsetjmp(ip_jmp, 0)) {
-    setitimer(ITIMER_REAL, &arm, NULL);
+    /* Flag first, then the timer: an expiry in between would otherwise
+       be ignored and the run would continue with no limit. */
     ip_in_target = 1;
+    setitimer(ITIMER_REAL, &arm, NULL);
     LLVMFuzzerTestOneInput(ip_input, ip_input_len);
     ip_in_target = 0;
   }
 
   setitimer(ITIMER_REAL, &disarm, NULL);
+  u64 elapsed_ms = ip_now_ms() - start_ms;
 
+  /* Always reached, whatever the verdict: restore the mask, give the
+     fuzzer its stdout/stderr back, count the execution. */
   if (unlikely(ip_fault)) { sigprocmask(SIG_SETMASK, &ip_base_mask, NULL); }
 
   if (ip_quiet) { ip_unsilence(); }
@@ -319,17 +397,32 @@ fsrv_run_result_t __attribute__((hot)) fuzzbiosis_run_target(
   fsrv->total_execs++;
   MEM_BARRIER();
 
-  if (unlikely(ip_fault)) {
-    if (ip_fault == SIGALRM) {
-      fsrv->last_run_timed_out = 1;
-      fsrv->last_kill_signal = fsrv->child_kill_signal;
-      fsrv->child_status = fsrv->child_kill_signal; /* WIFSIGNALED form */
-      return FSRV_RUN_TMOUT;
-    }
+  /* 1. Hang: the hard limit fired and the run was abandoned. */
+  if (unlikely(ip_fault == SIGALRM)) {
+    /* The process state is dirty now: fuzz_run_target() sees the flag and
+       de-instruments and restarts (deinstr_on_hang()). */
+    ip_last_run_hung = 1;
+    ip_save_hang(ip_afl);
+    fsrv->last_run_timed_out = 1;
+    fsrv->last_kill_signal = fsrv->child_kill_signal;
+    fsrv->child_status = fsrv->child_kill_signal; /* WIFSIGNALED form */
+    return FSRV_RUN_TMOUT;
+  }
 
+  /* 2. Crash: wins over a slow run. */
+  if (unlikely(ip_fault)) {
     fsrv->last_kill_signal = ip_fault;
     fsrv->child_status = ip_fault; /* WIFSIGNALED form */
     return FSRV_RUN_CRASH;
+  }
+
+  /* 3. Soft timeout: the run completed, but took too long. Its trap
+     counters are complete. */
+  if (unlikely(elapsed_ms > timeout)) {
+    fsrv->last_run_timed_out = 1;
+    fsrv->last_kill_signal = fsrv->child_kill_signal;
+    fsrv->child_status = fsrv->child_kill_signal; /* WIFSIGNALED form */
+    return FSRV_RUN_TMOUT;
   }
 
   return FSRV_RUN_OK;
@@ -435,7 +528,7 @@ void __attribute__((hot)) afl_fsrv_write_to_testcase(afl_forkserver_t *fsrv,
 fsrv_run_result_t __attribute__((hot)) afl_fsrv_run_target(
     afl_forkserver_t *fsrv, u32 timeout, volatile u8 *stop_soon_p) {
   (void)stop_soon_p;
-  return fuzzbiosis_run_target(fsrv, timeout);
+  return fuzzbiosis_run_target(fsrv, timeout, trap_hang_timeout);
 }
 
 /* No process to stop. */

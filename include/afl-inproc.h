@@ -24,7 +24,7 @@ void fuzzbiosis_set_input(u8 *buf, size_t len);
 
 /* Run the current input through the target: FSRV_RUN_OK, FSRV_RUN_TMOUT
    or FSRV_RUN_CRASH, with the same bookkeeping as the forkserver. */
-fsrv_run_result_t fuzzbiosis_run_target(afl_forkserver_t *fsrv, u32 timeout);
+fsrv_run_result_t fuzzbiosis_run_target(afl_forkserver_t *fsrv, u32 timeout, u32 hang_timeout);
 
 /* ---- src/afl-fuzz-restart.c -------------------------------------------- */
 

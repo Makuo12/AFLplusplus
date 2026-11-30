@@ -882,6 +882,7 @@ typedef struct afl_state {
   u32 *trap_virgin_bits;   /* trap mode: harness-owned virgin  */
   u64  trap_virgin_count;  /* trap ids ever reported (edges)  */
 
+
   u64 total_bitmap_size,                /* Total bit count for all bitmaps  */
       total_bitmap_entries;             /* Number of bitmaps counted        */
 

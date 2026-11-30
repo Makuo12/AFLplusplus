@@ -85,8 +85,11 @@ static int de_run(char *const argv[]) {
    afl-fuzz over its own path and restarts it with execv(). These symbols
    are defined only in that build, so they are NULL in a forkserver build. */
 extern const int afl_inproc_executor __attribute__((weak));
-const char *fuzzbiosis_exe_path(void) __attribute__((weak));
-int fuzzbiosis_request_restart(afl_state_t *afl, u32 de_edge_max)    __attribute__((weak));
+const char      *fuzzbiosis_exe_path(void) __attribute__((weak));
+int              fuzzbiosis_request_restart(afl_state_t *afl, u32 de_edge_max)
+    __attribute__((weak));
+int fuzzbiosis_request_hang_restart(afl_state_t *afl, u32 de_edge_max, u8 de_on)
+    __attribute__((weak));
 
 static u8   de_archive;                /* archive build: relink + restart  */
 static char de_archive_tool[PATH_MAX]; /* fuzzbiosis-archive.sh            */
@@ -520,4 +523,37 @@ void maybe_deinstrument(afl_state_t *afl) {
      still contains are not reported again. */
   afl_fsrv_start(&afl->fsrv, afl->argv, &afl->stop_soon,
                  afl->afl_env.afl_debug_child);
+}
+
+/* A run hit the hard hang limit (afl-inproc.c); its input is already in
+   hangs/. The process state is dirty after the abandoned run, so it has to
+   restart in any case. Before that, retire the traps fired since the last
+   rebuild (the hung run's included: deinstr_note_run() has counted them),
+   ignoring the batch size and the start delay. If the rebuild fails or
+   there is nothing to remove, the current binary is restarted. */
+
+void deinstr_on_hang(afl_state_t *afl) {
+  if (!fuzzbiosis_request_hang_restart) { return; } /* forkserver build */
+
+  if (de_enabled && de_archive && de_edge_count + de_edge_loop_count) {
+    ACTF("Hang: de-instrumenting (%u new edges, %u loop buckets)...",
+         de_edge_count, de_edge_loop_count);
+
+    deinstr_stop_forkserver(afl);
+
+    if (remove_instrumentation(afl) == 0) {
+      clear_file(de_meta);
+      clear_file(de_thr);
+      de_edge_count = 0;
+      de_edge_loop_count = 0;
+      de_on = 1; /* a rebuild has happened */
+
+    } else {
+      WARNF("Hang: de-instrumentation failed, restarting the old binary.");
+    }
+  }
+
+  if (fuzzbiosis_request_hang_restart(afl, de_edge_max, de_on)) {
+    FATAL("Hang: cannot restart, and the process is unusable after a hang");
+  }
 }
