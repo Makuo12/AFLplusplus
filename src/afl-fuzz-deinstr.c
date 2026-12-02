@@ -1,30 +1,52 @@
 /*
-   american fuzzy lop++ - de-instrumentation for trap mode
-   -------------------------------------------------------
+   american fuzzy lop++ - de-instrumentation for trap mode (Fuzzbiosis)
+   --------------------------------------------------------------------
 
-   Port of the de-instrumentation from the trap-based AFL fork.
+   Port of the de-instrumentation from the trap-based AFL fork, for the
+   Fuzzbiosis build: the target is linked into afl-fuzz (src/afl-inproc.c)
+   and runs in this process. There is no fork server and no separate target
+   binary; new target code means a new afl-fuzz.
 
    The harness logs every fully retired trap id to META_DATA_FILE and every
    raised loop threshold to LOOP_THRESHOLD_FILE. Once more than DE_EDGE_MAX
    new edges + loop buckets have been reported since the last rebuild, we:
 
-     1. stop the forkserver,
-     2. run remove_edge on the IR (drops retired traps, bakes in thresholds),
-     3. relink the target,
-     4. promote the new IR, swap in the new binary,
-     5. clear the two harness files and restart the forkserver.
+     1. run remove_edge on the IR (drops retired traps, bakes in thresholds),
+     2. compile the reduced IR,
+     3. bundle it with the runtime into a new libtarget.a
+   (fuzzbiosis-archive.sh),
+     4. relink afl-fuzz with it (afl-fuzz-relink.sh),
+     5. promote the new IR, swap in the new afl-fuzz,
+     6. clear the two harness files and restart on the new afl-fuzz
+        (afl-fuzz-restart.c: save the trap state, stop cleanly, execv).
+
+   Until step 6 this process keeps running its old code: the rebuild only
+   writes new files. So a failed rebuild needs no recovery; fuzzing just
+   goes on, and the next attempt retries the same batch.
+
+   build.slurm writes the matching settings into output/fuzzbiosis.deinstr.env.
 
    Environment:
-     OUTPUT_HOME          dir with remove_edge, main.transformed.ll, fuzzer.bc
+     OUTPUT_HOME          the campaign's own copy of output/ (the IR and
+                          libtarget.a are rewritten in place: never share it
+                          between campaigns)
+     DE_IR_FILE           instrumented IR in OUTPUT_HOME (fuzzbiosis.ll)
      META_DATA_FILE       written by the harness (retired trap ids)
      LOOP_THRESHOLD_FILE  written by the harness (id,threshold)
      DE_EDGE_MAX          rebuild threshold (default 4000)
-     DE_EDGE_ARC          set: link with bfd + --image-base (cluster build)
-     DE_CLANGXX           compiler for the relink (default clang++)
-     BASE_ADDRESS         image base for DE_EDGE_ARC (default 0x400000)
-     DE_LINK_EXTRA        extra arguments for the relink, space separated
-                          (e.g. the persistent closure runtime objects and
-                          its -Wl,--wrap=... flags); must match the build
+     DE_RUN_TIME_TO_START seconds before the first rebuild (default 7200)
+     DE_CLANGXX           compiler for the rebuild (default clang++). Set it
+                          to the build's clang++: the IR only parses with the
+                          LLVM version that wrote it.
+     DE_LINK_EXTRA        the rest of the archive, space separated: the
+                          harness + trap runtime and the closure runtime
+                          (fuzzbiosis.o track.o), as in build.slurm.
+                          Libraries (-l...) belong in afl-fuzz-relink.sh.
+     FUZZBIOSIS_ARCHIVE   fuzzbiosis-archive.sh (default: next to afl-fuzz)
+     FUZZBIOSIS_RELINK    afl-fuzz-relink.sh (default: next to afl-fuzz)
+
+   Each campaign needs its own copy of afl-fuzz as well: a rebuild replaces
+   the afl-fuzz binary it runs from.
 
    Only active in trap mode. If anything is missing, it is disabled with a
    warning and fuzzing continues normally.
@@ -34,18 +56,25 @@
 #include "afl-fuzz.h"
 #include <sys/wait.h>
 
-static u32 de_edge_count;      /* new edges since last de-instrumentation  */
-static u32 de_edge_loop_count; /* new loop buckets since last rebuild      */
-static u32 de_edge_max = 4000; /* DE_EDGE_MAX env                          */
-static u8  de_arc;             /* DE_EDGE_ARC env: bfd + image-base link   */
-static u8  de_enabled;         /* config validated at startup              */
-static u8  de_on; /*this is set to true only when the first de-instrumentation
-                     has been performed*/
-static u8 *de_out_home, *de_meta, *de_thr, *de_clangxx, *de_base, *de_ir_file;
+/* afl-fuzz-restart.c */
+const char *fuzzbiosis_exe_path(void);
+int         fuzzbiosis_request_restart(afl_state_t *afl, u32 de_edge_max);
+int         fuzzbiosis_request_hang_restart(afl_state_t *afl, u32 de_edge_max,
+                                            u8 de_on);
+
+static u32    de_edge_count;      /* new edges since last de-instrumentation  */
+static u32    de_edge_loop_count; /* new loop buckets since last rebuild      */
+static u32    de_edge_max = 4000; /* DE_EDGE_MAX env                          */
+static u8     de_enabled;         /* config validated at startup              */
+static u8     de_on;              /* start delay over / a rebuild happened    */
+static u8    *de_out_home, *de_meta, *de_thr, *de_clangxx, *de_ir_file;
 static time_t de_start_up;
 static u8    *de_link_extra; /* DE_LINK_EXTRA: owned copy, tokenized once */
 static char  *de_extra_argv[96];
 static int    de_extra_argc;
+
+static char de_archive_tool[PATH_MAX]; /* fuzzbiosis-archive.sh */
+static char de_relink_tool[PATH_MAX];  /* afl-fuzz-relink.sh    */
 
 static int de_run_time_to_start = 0;
 
@@ -78,23 +107,6 @@ static int de_run(char *const argv[]) {
   return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
 }
 
-/* Read and validate the configuration once, at startup. */
-
-/* Fuzzbiosis archive build (src/afl-inproc.c): the target is statically
-   linked into afl-fuzz. A rebuild then produces a new libtarget.a, relinks
-   afl-fuzz over its own path and restarts it with execv(). These symbols
-   are defined only in that build, so they are NULL in a forkserver build. */
-extern const int afl_inproc_executor __attribute__((weak));
-const char      *fuzzbiosis_exe_path(void) __attribute__((weak));
-int              fuzzbiosis_request_restart(afl_state_t *afl, u32 de_edge_max)
-    __attribute__((weak));
-int fuzzbiosis_request_hang_restart(afl_state_t *afl, u32 de_edge_max, u8 de_on)
-    __attribute__((weak));
-
-static u8   de_archive;                /* archive build: relink + restart  */
-static char de_archive_tool[PATH_MAX]; /* fuzzbiosis-archive.sh            */
-static char de_relink_tool[PATH_MAX];  /* afl-fuzz-relink.sh               */
-
 /* FUZZBIOSIS_ARCHIVE / FUZZBIOSIS_RELINK, or the script next to afl-fuzz. */
 
 static int de_find_tool(char *dst, const char *env, const char *name) {
@@ -102,7 +114,7 @@ static int de_find_tool(char *dst, const char *env, const char *name) {
   if (v && *v) {
     snprintf(dst, PATH_MAX, "%s", v);
   } else {
-    const char *exe = fuzzbiosis_exe_path ? fuzzbiosis_exe_path() : NULL;
+    const char *exe = fuzzbiosis_exe_path();
     const char *slash = exe ? strrchr(exe, '/') : NULL;
     if (!slash) { return -1; }
     snprintf(dst, PATH_MAX, "%.*s/%s", (int)(slash - exe), exe, name);
@@ -110,18 +122,23 @@ static int de_find_tool(char *dst, const char *env, const char *name) {
   return access(dst, X_OK);
 }
 
+/* Read and validate the configuration once, at startup. */
+
 void deinstr_setup(afl_state_t *afl) {
   u32 i;
 
-  if (getenv("DE_EDGE_MAX")) { de_edge_max = atoi(getenv("DE_EDGE_MAX")); }
-  if (getenv("DE_EDGE_ARC")) { de_arc = 1; }
+  /* The counters read below (TRAP_NEW_EDGE_IDX / TRAP_NEW_LOOP_IDX) only
+     exist in trap mode; in any other mode those words of the map are
+     ordinary coverage and would trigger rebuilds at random. */
+  if (!afl->trap_mode) { return; }
 
-  de_out_home = getenv("OUTPUT_HOME");
-  de_meta = getenv("META_DATA_FILE");
-  de_thr = getenv("LOOP_THRESHOLD_FILE");
-  de_clangxx = getenv("DE_CLANGXX");
-  de_base = getenv("BASE_ADDRESS");
-  de_ir_file = getenv("DE_IR_FILE");
+  if (getenv("DE_EDGE_MAX")) { de_edge_max = atoi(getenv("DE_EDGE_MAX")); }
+
+  de_out_home = (u8 *)getenv("OUTPUT_HOME");
+  de_meta = (u8 *)getenv("META_DATA_FILE");
+  de_thr = (u8 *)getenv("LOOP_THRESHOLD_FILE");
+  de_clangxx = (u8 *)getenv("DE_CLANGXX");
+  de_ir_file = (u8 *)getenv("DE_IR_FILE");
 
   de_run_time_to_start = 2 * 60 * 60; /* default: 2 hours */
 
@@ -136,7 +153,12 @@ void deinstr_setup(afl_state_t *afl) {
     }
   }
 
-  if (!de_clangxx) { de_clangxx = "clang++"; }
+  if (!de_clangxx) {
+    de_clangxx = (u8 *)"clang++";
+    WARNF(
+        "DE_CLANGXX not set - rebuilding with 'clang++' from PATH; it must be "
+        "the LLVM version that built the IR, or every rebuild fails.");
+  }
 
   /* Split DE_LINK_EXTRA into separate arguments once, at startup. */
   if (getenv("DE_LINK_EXTRA")) {
@@ -155,7 +177,6 @@ void deinstr_setup(afl_state_t *afl) {
       de_extra_argv[de_extra_argc++] = tok;
     }
   }
-  if (!de_base) { de_base = "0x400000"; }
 
   if (!de_out_home || !de_meta || !de_thr || !de_ir_file) {
     WARNF(
@@ -164,19 +185,19 @@ void deinstr_setup(afl_state_t *afl) {
     return;
   }
 
-  /* afl-fuzz links only the IR: the harness (shared.bc + forkserver.bc or
-     persistent.bc) and the closure runtime must come from DE_LINK_EXTRA. */
+  /* The rebuild compiles only the IR: the harness, trap runtime and closure
+     runtime (fuzzbiosis.o, track.o) must come from DE_LINK_EXTRA. */
   if (!de_extra_argc) {
     WARNF(
-        "DE_LINK_EXTRA is empty (no harness or runtime to link) - "
-        "de-instrumentation "
-        "DISABLED.");
+        "DE_LINK_EXTRA is empty (no harness or runtime to bundle) - "
+        "de-instrumentation DISABLED.");
     return;
   }
-  u8 *need[] = {"remove_edge", de_ir_file, NULL};
+
+  u8 *need[] = {(u8 *)"remove_edge", de_ir_file, NULL};
   for (i = 0; need[i]; i++) {
     u8 *p = alloc_printf("%s/%s", de_out_home, need[i]);
-    if (access(p, R_OK)) {
+    if (access((char *)p, R_OK)) {
       WARNF("'%s' not readable - de-instrumentation DISABLED.", p);
       ck_free(p);
       return;
@@ -185,18 +206,33 @@ void deinstr_setup(afl_state_t *afl) {
     ck_free(p);
   }
 
-  if (&afl_inproc_executor) {
-    if (de_find_tool(de_archive_tool, "FUZZBIOSIS_ARCHIVE",
-                     "fuzzbiosis-archive.sh") ||
-        de_find_tool(de_relink_tool, "FUZZBIOSIS_RELINK",
-                     "afl-fuzz-relink.sh")) {
-      WARNF(
-          "fuzzbiosis-archive.sh / afl-fuzz-relink.sh not found next to "
-          "afl-fuzz (or FUZZBIOSIS_ARCHIVE / FUZZBIOSIS_RELINK) - "
-          "de-instrumentation DISABLED.");
+  /* Check the files in DE_LINK_EXTRA now: a wrong path would otherwise only
+     show up at the first rebuild, hours in, as a failure that repeats every
+     time. Flags are not checked. */
+  for (int k = 0; k < de_extra_argc; k++) {
+    if (de_extra_argv[k][0] == '-') { continue; }
+    if (access(de_extra_argv[k], R_OK)) {
+      WARNF("DE_LINK_EXTRA: '%s' not readable - de-instrumentation DISABLED.",
+            de_extra_argv[k]);
       return;
     }
-    de_archive = 1;
+  }
+
+  if (de_find_tool(de_archive_tool, "FUZZBIOSIS_ARCHIVE",
+                   "fuzzbiosis-archive.sh") ||
+      de_find_tool(de_relink_tool, "FUZZBIOSIS_RELINK", "afl-fuzz-relink.sh")) {
+    WARNF(
+        "fuzzbiosis-archive.sh / afl-fuzz-relink.sh not found next to "
+        "afl-fuzz (or FUZZBIOSIS_ARCHIVE / FUZZBIOSIS_RELINK) - "
+        "de-instrumentation DISABLED.");
+    return;
+  }
+
+  if (!fuzzbiosis_exe_path()) {
+    WARNF(
+        "path of this afl-fuzz unknown (cannot replace it) - "
+        "de-instrumentation DISABLED.");
+    return;
   }
 
   de_enabled = 1;
@@ -208,7 +244,7 @@ void deinstr_setup(afl_state_t *afl) {
   if (getenv("FUZZBIOSIS_DE_EDGE_MAX")) {
     de_edge_max = atoi(getenv("FUZZBIOSIS_DE_EDGE_MAX"));
   }
-  OKF("De-instrumentation enabled (threshold %u edges, %d extra link args).",
+  OKF("De-instrumentation enabled (threshold %u edges, %d extra archive args).",
       de_edge_max, de_extra_argc);
 }
 
@@ -223,18 +259,8 @@ void deinstr_note_run(afl_state_t *afl) {
   de_edge_loop_count += t[TRAP_NEW_LOOP_IDX];
 }
 
-/* Returns 0 on success. Order of commits is chosen so every partial failure
-   is harmless:
-     1. remove_edge  old IR -> new_ll          (nothing committed)
-     2. relink       new_ll -> new_bin         (nothing committed)
-     3. promote IR   new_ll -> main.transformed.ll
-     4. swap binary  new_bin -> target_path
-   The IR is the source of truth and the binary is derived from it. If step 4
-   fails after step 3, the old binary keeps running, the next attempt rebuilds
-   from the already-reduced IR, and stale ids in the meta file are harmless. */
-
-/* Archive build. Same idea, more derived artifacts; still every partial
-   failure is harmless:
+/* Rebuild. Returns 0 on success. The order of commits makes every partial
+   failure harmless:
      1. remove_edge  old IR -> new_ll                          (nothing
    committed)
      2. compile      new_ll -> new_target.o                    (nothing
@@ -245,17 +271,20 @@ void deinstr_note_run(afl_state_t *afl) {
    committed)
      5. promote IR   new_ll -> DE_IR_FILE
      6. swap binary  new_exe -> this afl-fuzz (rename() works while it runs)
-   The running process keeps the old code until it re-executes itself.
+   The IR is the source of truth and the binary is derived from it. If step 6
+   fails after step 5, this process keeps its code, the next attempt rebuilds
+   from the already-reduced IR, and stale ids in the meta file are harmless.
    The archive is kept as OUTPUT_HOME/libtarget.a for reference. */
 
-static int remove_instrumentation_archive(afl_state_t *afl) {
+static int remove_instrumentation(void) {
   int         ret = -1;
   const char *exe = fuzzbiosis_exe_path();
-  (void)afl;
 
   u8 *remove_edge_bin = alloc_printf("%s/remove_edge", de_out_home);
   u8 *in_ll = alloc_printf("%s/%s", de_out_home, de_ir_file);
-  u8 *new_ll = alloc_printf("%s/new.ll", de_out_home);
+  /* Named after the IR; keeps the .ll extension, which clang uses to pick
+     the input language. */
+  u8 *new_ll = alloc_printf("%s/new.%s", de_out_home, de_ir_file);
   u8 *new_obj = alloc_printf("%s/new_target.o", de_out_home);
   u8 *new_lib = alloc_printf("%s/libtarget.new.a", de_out_home);
   u8 *lib = alloc_printf("%s/libtarget.a", de_out_home);
@@ -265,7 +294,9 @@ static int remove_instrumentation_archive(afl_state_t *afl) {
                     (char *)de_meta,         "-o", (char *)new_ll, "-l",
                     (char *)de_thr,          NULL};
 
-  /* Code generation only, as in the forkserver build's final link. */
+  /* Code generation only, exactly as build.slurm compiles fuzzbiosis.ll:
+     the IR is already optimized and instrumented (no re-optimization, no
+     duplicated traps). */
   char *stage2[] = {(char *)de_clangxx,
                     "-O3",
                     "-funroll-loops",
@@ -282,9 +313,9 @@ static int remove_instrumentation_archive(afl_state_t *afl) {
                     (char *)new_obj,
                     NULL};
 
-  /* The archive tool bundles the target with its runtime (DE_LINK_EXTRA:
-     objects, bitcode, -Wl,--wrap=... flags) and hides every symbol but the
-     entry points, so nothing clashes with afl-fuzz's own. */
+  /* The archive tool bundles the target with its runtime (DE_LINK_EXTRA)
+     and hides every symbol but the entry points, so nothing clashes with
+     afl-fuzz's own. */
   char *stage3[160];
   int   n = 0;
   stage3[n++] = de_archive_tool;
@@ -296,6 +327,7 @@ static int remove_instrumentation_archive(afl_state_t *afl) {
   }
   stage3[n] = NULL;
 
+  /* afl-fuzz-relink.sh carries the link flags and the target's libraries. */
   char *stage4[] = {de_relink_tool, (char *)new_lib, (char *)new_exe, NULL};
 
   if (de_run(stage1)) {
@@ -316,13 +348,13 @@ static int remove_instrumentation_archive(afl_state_t *afl) {
   }
 
   /* Step 5: promote IR. If this fails nothing has changed yet. */
-  if (rename(new_ll, in_ll)) {
+  if (rename((char *)new_ll, (char *)in_ll)) {
     WARNF("could not promote IR '%s'", new_ll);
     goto out;
   }
 
   /* Step 6: swap binary. */
-  if (rename(new_exe, exe)) {
+  if (rename((char *)new_exe, exe)) {
     WARNF(
         "could not install '%s' (IR already promoted; next try rebuilds "
         "from it)",
@@ -330,16 +362,18 @@ static int remove_instrumentation_archive(afl_state_t *afl) {
     goto out;
   }
 
-  if (rename(new_lib, lib)) { WARNF("could not keep '%s'", lib); }
+  if (rename((char *)new_lib, (char *)lib)) {
+    WARNF("could not keep '%s'", lib);
+  }
   ret = 0;
 
 out:
   if (ret) { /* ignore errors */
-    unlink(new_exe);
-    unlink(new_lib);
-    unlink(new_ll);
+    unlink((char *)new_exe);
+    unlink((char *)new_lib);
+    unlink((char *)new_ll);
   }
-  unlink(new_obj);
+  unlink((char *)new_obj);
 
   ck_free(remove_edge_bin);
   ck_free(in_ll);
@@ -351,112 +385,11 @@ out:
   return ret;
 }
 
-static int remove_instrumentation(afl_state_t *afl) {
-  int ret = -1;
-
-  if (de_archive) { return remove_instrumentation_archive(afl); }
-
-  u8 *target_path = afl->fsrv.target_path;
-  u8 *remove_edge_bin = alloc_printf("%s/remove_edge", de_out_home);
-  u8 *in_ll = alloc_printf("%s/%s", de_out_home, de_ir_file);
-  u8 *new_ll = alloc_printf("%s/new.ll", de_out_home);
-  u8 *new_bin = alloc_printf("%s.new", target_path);
-  u8 *base_flag = alloc_printf("-Wl,--image-base=%s", de_base);
-
-  char *stage1[] = {(char *)remove_edge_bin, "-i", (char *)in_ll,  "-m",
-                    (char *)de_meta,         "-o", (char *)new_ll, "-l",
-                    (char *)de_thr,          NULL};
-
-  char *stage2[160];
-  int   n = 0;
-  stage2[n++] = (char *)de_clangxx;
-  stage2[n++] = "-O3";
-  stage2[n++] = "-funroll-loops";
-  stage2[n++] = "-DNDEBUG";
-  stage2[n++] = "-fno-stack-protector";
-  stage2[n++] = "-fomit-frame-pointer";
-  stage2[n++] = "-fno-semantic-interposition";
-  stage2[n++] = "-fvisibility=hidden";
-  /* Same as the build's final link: the IR is already optimized and
-     instrumented, only generate code (no re-optimization, no duplicated
-     traps). */
-
-  stage2[n++] = "-Xclang";
-  stage2[n++] = "-disable-llvm-passes";
-  stage2[n++] = (char *)new_ll;
-  for (int k = 0; k < de_extra_argc; k++) {
-    stage2[n++] = de_extra_argv[k];
-  }
-  stage2[n++] = "-no-pie";
-  if (de_arc) {
-    stage2[n++] = "-fuse-ld=bfd";
-    stage2[n++] = (char *)base_flag;
-    stage2[n++] = "-Wl,-z,noseparate-code";
-  }
-
-  stage2[n++] = "-o";
-  stage2[n++] = (char *)new_bin;
-  stage2[n] = NULL;
-
-  if (de_run(stage1)) {
-    WARNF("remove_edge failed");
-    goto out;
-  }
-
-  if (de_run(stage2)) {
-    WARNF("relink failed");
-    goto out;
-  }
-
-  /* Step 3: promote IR. If this fails nothing has changed yet. */
-  if (rename(new_ll, in_ll)) {
-    WARNF("could not promote IR '%s'", new_ll);
-    goto out;
-  }
-
-  /* Step 4: swap binary. rename() works even if the old inode is executing. */
-  if (rename(new_bin, target_path)) {
-    WARNF(
-        "could not install '%s' (IR already promoted; next try rebuilds "
-        "from it)",
-        new_bin);
-    goto out;
-  }
-
-  ret = 0;
-
-out:
-  if (ret) { /* ignore errors */
-
-    unlink(new_bin);
-    unlink(new_ll);
-  }
-
-  ck_free(remove_edge_bin);
-  ck_free(in_ll);
-  ck_free(new_ll);
-  ck_free(new_bin);
-  ck_free(base_flag);
-  return ret;
-}
-
-/* Stop the forkserver so the target binary can be rewritten. AFL++'s
-   afl_fsrv_kill() kills the forkserver and its current child and closes the
-   pipes, but only reaps without blocking; wait for it here so no stale
-   process can still write to the harness files. */
-
-static void deinstr_stop_forkserver(afl_state_t *afl) {
-  s32 pid = afl->fsrv.fsrv_pid;
-
-  afl_fsrv_kill(&afl->fsrv);
-  if (pid > 0) { waitpid(pid, NULL, 0); } /* ECHILD is fine too */
-
-  /* Don't let the last run's counters leak into the next one. */
-  memset(afl->fsrv.trace_bits, 0, afl->fsrv.map_size);
-}
-
 /* Truncate a harness-written file, creating it if missing so the harness can
-   always open it. Only call while no forkserver/child is alive. */
+   always open it. The harness only writes while the target runs an input,
+   and this is only called between inputs, so nothing writes meanwhile. The
+   harness opened the files with O_APPEND, so its next write lands at the
+   new end. */
 
 static void clear_file(const u8 *path) {
   s32 fd = open((char *)path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
@@ -468,6 +401,20 @@ static void clear_file(const u8 *path) {
   }
 
   close(fd);
+}
+
+/* Rebuild, and on success clear the batch. Returns 0 on success. */
+
+static int deinstr_rebuild(void) {
+  if (remove_instrumentation()) { return -1; }
+
+  /* The batch is now baked into the new afl-fuzz and the promoted IR. */
+  clear_file(de_meta);
+  clear_file(de_thr);
+  de_edge_count = 0;
+  de_edge_loop_count = 0;
+  de_on = 1; /* a rebuild has happened */
+  return 0;
 }
 
 /* Called after every fuzzing execution, from common_fuzz_stuff(). */
@@ -482,47 +429,34 @@ void maybe_deinstrument(afl_state_t *afl) {
   if (!de_on) {
     time_t current_time = time(NULL);
     double difference = difftime(current_time, de_start_up);
-    if (difference < de_run_time_to_start) {
-      return;
-    } else {
-      de_on = 1;
-    }
+    if (difference < de_run_time_to_start) { return; }
+    de_on = 1;
   }
 
   ACTF("De-instrumenting (%u new edges, %u loop buckets)...", de_edge_count,
        de_edge_loop_count);
 
-  deinstr_stop_forkserver(afl); /* no writers from here on */
-
-  if (remove_instrumentation(afl) == 0) {
-    OKF("De-instrumentation done, restarting.");
-
-    /* Success only: the batch is now baked into the new binary and the
-       promoted IR. */
-    clear_file(de_meta);
-    clear_file(de_thr);
-
-    de_edge_count = 0;
-    de_edge_loop_count = 0;
-
-    /* Archive build: the new code is in the relinked afl-fuzz on disk.
-       Save the trap state, stop cleanly and re-execute it. */
-    if (de_archive && fuzzbiosis_request_restart(afl, de_edge_max) == 0) {
-      return;
-    }
-
-  } else {
-    /* Old binary kept. Meta/threshold files are NOT cleared, so the same
-       batch plus anything new is retried next time. */
-    WARNF("De-instrumentation failed, continuing with old binary.");
+  if (deinstr_rebuild()) {
+    /* This process still runs its old code, untouched. Meta/threshold files
+       are NOT cleared, so the same batch plus anything new is retried. */
+    WARNF("De-instrumentation failed, continuing with the current code.");
     de_edge_max *= 2; /* don't retry on every exec */
+    return;
   }
 
-  /* Restart: with the old binary on failure, the new one on success. The
-     virgin map lives in shared memory and survives, so traps the new binary
-     still contains are not reported again. */
-  afl_fsrv_start(&afl->fsrv, afl->argv, &afl->stop_soon,
-                 afl->afl_env.afl_debug_child);
+  /* The new code is in the relinked afl-fuzz on disk: save the trap state,
+     stop cleanly and re-execute it. */
+  if (fuzzbiosis_request_restart(afl, de_edge_max)) {
+    /* The rebuilt afl-fuzz is installed and takes over at the next start of
+       the campaign; until then this process goes on with its old code. The
+       virgin map is unchanged, so its traps are not reported again. */
+    WARNF(
+        "De-instrumentation done, but the restart could not be arranged - "
+        "continuing with the current code.");
+    return;
+  }
+
+  OKF("De-instrumentation done, restarting.");
 }
 
 /* A run hit the hard hang limit (afl-inproc.c); its input is already in
@@ -530,26 +464,16 @@ void maybe_deinstrument(afl_state_t *afl) {
    restart in any case. Before that, retire the traps fired since the last
    rebuild (the hung run's included: deinstr_note_run() has counted them),
    ignoring the batch size and the start delay. If the rebuild fails or
-   there is nothing to remove, the current binary is restarted. */
+   there is nothing to remove, the current afl-fuzz is restarted. */
 
 void deinstr_on_hang(afl_state_t *afl) {
-  if (!fuzzbiosis_request_hang_restart) { return; } /* forkserver build */
-
-  if (de_enabled && de_archive && de_edge_count + de_edge_loop_count) {
+  if (de_enabled && de_edge_count + de_edge_loop_count) {
     ACTF("Hang: de-instrumenting (%u new edges, %u loop buckets)...",
          de_edge_count, de_edge_loop_count);
 
-    deinstr_stop_forkserver(afl);
-
-    if (remove_instrumentation(afl) == 0) {
-      clear_file(de_meta);
-      clear_file(de_thr);
-      de_edge_count = 0;
-      de_edge_loop_count = 0;
-      de_on = 1; /* a rebuild has happened */
-
-    } else {
-      WARNF("Hang: de-instrumentation failed, restarting the old binary.");
+    if (deinstr_rebuild()) {
+      WARNF(
+          "Hang: de-instrumentation failed, restarting the current afl-fuzz.");
     }
   }
 
