@@ -14,17 +14,30 @@
      4. promote the new IR, swap in the new binary,
      5. clear the two harness files and restart the forkserver.
 
+   Used by the fork-server builds (afl-fuzz from the "fuzzer" branch):
+   ipc_forkserver.elf and ipc_persisent.elf. build.slurm writes the matching
+   settings for each into output/<target>.deinstr.env.
+
    Environment:
-     OUTPUT_HOME          dir with remove_edge, main.transformed.ll, fuzzer.bc
+     OUTPUT_HOME          the campaign's own copy of output/ (remove_edge and
+                          the IR are rewritten in place: never share it
+                          between campaigns)
+     DE_IR_FILE           instrumented IR in OUTPUT_HOME (ipc_forkserver.ll
+                          or ipc_persisent.ll)
      META_DATA_FILE       written by the harness (retired trap ids)
      LOOP_THRESHOLD_FILE  written by the harness (id,threshold)
      DE_EDGE_MAX          rebuild threshold (default 4000)
+     DE_RUN_TIME_TO_START seconds before the first rebuild (default 7200)
      DE_EDGE_ARC          set: link with bfd + --image-base (cluster build)
-     DE_CLANGXX           compiler for the relink (default clang++)
+     DE_CLANGXX           compiler for the relink (default clang++). Set it to
+                          the build's clang++: the IR only parses with the
+                          LLVM version that wrote it.
      BASE_ADDRESS         image base for DE_EDGE_ARC (default 0x400000)
-     DE_LINK_EXTRA        extra arguments for the relink, space separated
-                          (e.g. the persistent closure runtime objects and
-                          its -Wl,--wrap=... flags); must match the build
+     DE_LINK_EXTRA        the rest of the build's link line, space separated:
+                            forkserver: shared.bc forkserver.bc <TARGET_LIBS>
+                            persistent: shared.bc persistent.bc track.o
+                                        <TARGET_LIBS>
+                          No -Wl,--wrap: the redirect pass already did that.
 
    Only active in trap mode. If anything is missing, it is disabled with a
    warning and fuzzing continues normally.
@@ -108,7 +121,12 @@ void deinstr_setup(afl_state_t *afl) {
     }
   }
 
-  if (!de_clangxx) { de_clangxx = "clang++"; }
+  if (!de_clangxx) {
+    de_clangxx = "clang++";
+    WARNF(
+        "DE_CLANGXX not set - relinking with 'clang++' from PATH; it must be "
+        "the LLVM version that built the IR, or every rebuild fails.");
+  }
 
   /* Split DE_LINK_EXTRA into separate arguments once, at startup. */
   if (getenv("DE_LINK_EXTRA")) {
@@ -156,6 +174,18 @@ void deinstr_setup(afl_state_t *afl) {
     ck_free(p);
   }
 
+  /* Check the files in DE_LINK_EXTRA now: a wrong path would otherwise only
+     show up at the first rebuild, hours in, as a "relink failed" that
+     repeats every time. Flags (-l..., -Wl,...) are not checked. */
+  for (int k = 0; k < de_extra_argc; k++) {
+    if (de_extra_argv[k][0] == '-') { continue; }
+    if (access(de_extra_argv[k], R_OK)) {
+      WARNF("DE_LINK_EXTRA: '%s' not readable - de-instrumentation DISABLED.",
+            de_extra_argv[k]);
+      return;
+    }
+  }
+
   de_enabled = 1;
   de_start_up = time(NULL);
   OKF("De-instrumentation enabled (threshold %u edges, %d extra link args).",
@@ -189,7 +219,10 @@ static int remove_instrumentation(afl_state_t *afl) {
   u8 *target_path = afl->fsrv.target_path;
   u8 *remove_edge_bin = alloc_printf("%s/remove_edge", de_out_home);
   u8 *in_ll = alloc_printf("%s/%s", de_out_home, de_ir_file);
-  u8 *new_ll = alloc_printf("%s/new.ll", de_out_home);
+  /* Named after the IR, so two IR files in one OUTPUT_HOME never share a
+     scratch file. Keeps the .ll extension: clang picks the input language
+     from it. */
+  u8 *new_ll = alloc_printf("%s/new.%s", de_out_home, de_ir_file);
   u8 *new_bin = alloc_printf("%s.new", target_path);
   u8 *base_flag = alloc_printf("-Wl,--image-base=%s", de_base);
 
