@@ -1645,9 +1645,9 @@ void afl_check_environment(afl_state_t *afl) {
     trap_mode_setup(afl);
   }
 
-    if (getenv("AFL_NO_UI") && getenv("AFL_FORCE_UI")) {
-      FATAL("AFL_NO_UI and AFL_FORCE_UI are mutually exclusive");
-    }
+  if (getenv("AFL_NO_UI") && getenv("AFL_FORCE_UI")) {
+    FATAL("AFL_NO_UI and AFL_FORCE_UI are mutually exclusive");
+  }
 
   if (unlikely(afl->afl_env.afl_statsd)) { statsd_setup_format(afl); }
 
@@ -2721,6 +2721,18 @@ void afl_alloc_shared_memory(afl_state_t *afl) {
 }
 
 void afl_load_seeds(afl_state_t *afl) {
+  /* trap mode: restore every queue entry's calibration data from
+     .fuzzbiosis_queue_state instead of re-running the seeds. It takes
+     priority over fastresume.bin, which is refused after a rebuild. */
+  u8 trap_restored = 0;
+  if (unlikely(afl->trap_mode) && trap_load_queue_state(afl)) {
+    trap_restored = 1;
+    if (afl->fast_resume) {
+      ZLIBCLOSE(afl->fr_fd);
+      afl->fast_resume = 0;
+    }
+  }
+
   if (unlikely(afl->fast_resume)) {
     u64 resume_start = get_cur_time_us();
     // if we get here then we should abort on errors
@@ -2921,6 +2933,30 @@ void afl_load_seeds(afl_state_t *afl) {
         afl->fsrv.use_ijon = 1;
         configure_ijon_runtime(afl);
       }
+    }
+
+    if (afl->fsrv.support_shmem_fuzz && !afl->fsrv.use_shmem_fuzz) {
+      afl_shm_deinit(afl->shm_fuzz);
+      ck_free(afl->shm_fuzz);
+      afl->shm_fuzz = NULL;
+      afl->fsrv.support_shmem_fuzz = 0;
+      afl->fsrv.shmem_fuzz = NULL;
+    }
+
+  } else if (trap_restored) {
+    /* virgin_* are not used by trap mode (save_if_interesting_trap uses the
+       harness's trap map); keep them in their initial state. */
+    memset(afl->virgin_bits, 255, afl->map_size);
+    memset(afl->virgin_tmout, 255, afl->map_size);
+    memset(afl->virgin_crash, 255, afl->map_size);
+
+    /* No dry run, but the target still has to be loaded: afl_fsrv_start ->
+       fuzzbiosis_load, which also puts the trap virgin map back. */
+    if (!afl->fsrv.fsrv_pid) {
+      u8 vp_env_armed = vp_env_arm(afl);
+      afl_fsrv_start(&afl->fsrv, afl->argv, &afl->stop_soon,
+                     afl->afl_env.afl_debug_child);
+      if (vp_env_armed) { vp_env_disarm(); }
     }
 
     if (afl->fsrv.support_shmem_fuzz && !afl->fsrv.use_shmem_fuzz) {
@@ -3137,6 +3173,9 @@ void stop_fuzzing(afl_state_t *afl) {
   #ifdef INTROSPECTION
   fclose(afl->fsrv.det_plot_file);
   #endif
+
+  /* trap mode: per-entry state for the next start (restart or resume) */
+  trap_save_queue_state(afl);
 
   if (!afl->afl_env.afl_no_fastresume) {
     /* create fastresume.bin */

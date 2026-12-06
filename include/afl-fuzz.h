@@ -1480,6 +1480,9 @@ u8   trap_log_due(void);
 void deinstr_setup(afl_state_t *);
 void deinstr_note_run(afl_state_t *afl);
 void maybe_deinstrument(afl_state_t *);
+/*Trap saving of state*/
+void trap_save_queue_state(afl_state_t *afl);
+u8   trap_load_queue_state(afl_state_t *afl);
 /* End of Trap based instrumentation */
 u8   save_if_interesting(afl_state_t *, void *, u32, u8);
 u8   has_new_bits(afl_state_t *, u8 *);
