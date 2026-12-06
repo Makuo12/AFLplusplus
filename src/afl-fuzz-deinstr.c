@@ -44,6 +44,11 @@
                           Libraries (-l...) belong in afl-fuzz-relink.sh.
      FUZZBIOSIS_ARCHIVE   fuzzbiosis-archive.sh (default: next to afl-fuzz)
      FUZZBIOSIS_RELINK    afl-fuzz-relink.sh (default: next to afl-fuzz)
+     AFL_HANG_DEINT       what a run that hits the hard hang limit does:
+                          set (not "0"): de-instrument and restart afl-fuzz;
+                          unset: resume in this process, like after a crash
+                          (see deinstr_on_hang). Read in trap mode even when
+                          de-instrumentation itself is disabled.
 
    Each campaign needs its own copy of afl-fuzz as well: a rebuild replaces
    the afl-fuzz binary it runs from.
@@ -77,6 +82,12 @@ static char de_archive_tool[PATH_MAX]; /* fuzzbiosis-archive.sh */
 static char de_relink_tool[PATH_MAX];  /* afl-fuzz-relink.sh    */
 
 static int de_run_time_to_start = 0;
+
+/* Hard hangs (afl-inproc.c abandons the run with siglongjmp). */
+#define DE_HANG_STREAK_MAX 3  /* hangs in a row that mean "state broken"  */
+static u8  de_hang_deint;     /* AFL_HANG_DEINT: restart on every hang     */
+static u32 de_hang_streak;    /* consecutive executions that hung          */
+static u64 de_hang_last_exec; /* total_execs of the last hang             */
 
 /* Run a command and wait for it. 0 on success. */
 
@@ -131,6 +142,16 @@ void deinstr_setup(afl_state_t *afl) {
      exist in trap mode; in any other mode those words of the map are
      ordinary coverage and would trigger rebuilds at random. */
   if (!afl->trap_mode) { return; }
+
+  /* Read before any early return below: it applies whether or not
+     de-instrumentation is configured (e.g. reentrant_inproc). */
+  {
+    const char *h = getenv("AFL_HANG_DEINT");
+    de_hang_deint = h && *h && strcmp(h, "0");
+    OKF("Hard hangs: %s.", de_hang_deint
+                               ? "de-instrument and restart (AFL_HANG_DEINT)"
+                               : "resume in this process");
+  }
 
   if (getenv("DE_EDGE_MAX")) { de_edge_max = atoi(getenv("DE_EDGE_MAX")); }
 
@@ -460,13 +481,45 @@ void maybe_deinstrument(afl_state_t *afl) {
 }
 
 /* A run hit the hard hang limit (afl-inproc.c); its input is already in
-   hangs/. The process state is dirty after the abandoned run, so it has to
-   restart in any case. Before that, retire the traps fired since the last
-   rebuild (the hung run's included: deinstr_note_run() has counted them),
-   ignoring the batch size and the start delay. If the rebuild fails or
-   there is nothing to remove, the current afl-fuzz is restarted. */
+   hangs/.
+
+   AFL_HANG_DEINT unset (default): resume in this process. The run was
+   abandoned with siglongjmp, exactly like a crash: the harness sees that
+   its last input was not reset (data_reset == 0) and resets the target's
+   files, heap, mappings and globals before the next input. The traps the
+   hung run fired are counted already (deinstr_note_run) and retired at the
+   next normal de-instrumentation. If DE_HANG_STREAK_MAX executions in a row
+   hang, the process state is taken to be broken (e.g. the target was cut
+   off inside malloc or stdio and every later run blocks on it), and it
+   falls through to the restart below.
+
+   AFL_HANG_DEINT set: restart on every hang. Before that, retire the traps
+   fired since the last rebuild (the hung run's included), ignoring the
+   batch size and the start delay. If the rebuild fails or there is nothing
+   to remove, the current afl-fuzz is restarted. */
 
 void deinstr_on_hang(afl_state_t *afl) {
+  u64 exec = afl->fsrv.total_execs;
+  de_hang_streak = (de_hang_last_exec && exec == de_hang_last_exec + 1)
+                       ? de_hang_streak + 1
+                       : 1;
+  de_hang_last_exec = exec;
+
+  if (!de_hang_deint) {
+    if (de_hang_streak < DE_HANG_STREAK_MAX) {
+      WARNF(
+          "Hang: run abandoned at the hard limit, resuming in this process "
+          "(%u in a row; AFL_HANG_DEINT=1 restarts instead).",
+          de_hang_streak);
+      return;
+    }
+
+    WARNF(
+        "Hang: %u runs in a row hit the hard limit, the process state looks "
+        "broken - restarting.",
+        de_hang_streak);
+  }
+
   if (de_enabled && de_edge_count + de_edge_loop_count) {
     ACTF("Hang: de-instrumenting (%u new edges, %u loop buckets)...",
          de_edge_count, de_edge_loop_count);

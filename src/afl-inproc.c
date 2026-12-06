@@ -39,13 +39,16 @@
 
    Environment:
      AFL_DEBUG_CHILD          let the target write to stdout/stderr
+     FUZZBIOSIS_HANG_TIMEOUT  hard hang limit in ms (default 60000, min 1000)
 
    Crashes, timeouts and hangs: a fatal signal raised while the target runs
    jumps back with siglongjmp() and the run is reported as FSRV_RUN_CRASH.
    A run longer than the timeout (-t) is allowed to finish and is reported
    as FSRV_RUN_TMOUT. A run longer than the hang limit (trap_hang_timeout)
    is abandoned by the SIGALRM of the per-run timer, also as FSRV_RUN_TMOUT,
-   with fuzzbiosis_last_run_hung() set. A signal raised while the
+   with fuzzbiosis_last_run_hung() set; deinstr_on_hang() then either
+   resumes (default) or restarts afl-fuzz (AFL_HANG_DEINT). A signal raised
+   while the
    fuzzer itself runs is not caught; it gets the default action. After a
    crash the process keeps going: if the target damaged memory or died
    holding a libc lock, the fuzzer can misbehave later.
@@ -88,7 +91,8 @@ static s32 ip_saved_out = -1, ip_saved_err = -1, ip_devnull = -1;
      exec_tmout (-t)    soft timeout: the run is allowed to finish, and is
                         reported as FSRV_RUN_TMOUT if it took longer;
      trap_hang_timeout  hard limit: SIGALRM abandons the run (siglongjmp)
-                        and it is reported as a hang. */
+                        and it is reported as a hang. Default 60 s,
+                        FUZZBIOSIS_HANG_TIMEOUT (ms) overrides it. */
 static u32 trap_hang_timeout = 60000;
 static u8  ip_last_run_hung; /* the last run hit the hard limit */
 
@@ -240,6 +244,21 @@ void fuzzbiosis_load(afl_forkserver_t *fsrv, char **argv, u8 debug_output) {
           "in memory");
       break;
     }
+  }
+
+  /* Hard hang limit, in ms. */
+  {
+    const char *h = getenv("FUZZBIOSIS_HANG_TIMEOUT");
+    if (h && *h) {
+      char         *end = NULL;
+      unsigned long v = strtoul(h, &end, 10);
+      if (*end || v < 1000 || v > 24UL * 60 * 60 * 1000) {
+        FATAL("inproc: FUZZBIOSIS_HANG_TIMEOUT=%s: must be 1000-86400000 ms",
+              h);
+      }
+      trap_hang_timeout = (u32)v;
+    }
+    OKF("inproc: hard hang limit %u ms.", trap_hang_timeout);
   }
 
   ip_quiet = !debug_output;
@@ -399,8 +418,9 @@ fsrv_run_result_t __attribute__((hot)) fuzzbiosis_run_target(
 
   /* 1. Hang: the hard limit fired and the run was abandoned. */
   if (unlikely(ip_fault == SIGALRM)) {
-    /* The process state is dirty now: fuzz_run_target() sees the flag and
-       de-instruments and restarts (deinstr_on_hang()). */
+    /* fuzz_run_target() sees the flag and calls deinstr_on_hang(): resume
+       (the harness resets the target before the next input, as after a
+       crash), or de-instrument and restart with AFL_HANG_DEINT. */
     ip_last_run_hung = 1;
     ip_save_hang(ip_afl);
     fsrv->last_run_timed_out = 1;

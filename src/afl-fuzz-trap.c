@@ -9,6 +9,9 @@
 
 void mark_as_redundant(afl_state_t *, struct queue_entry *, u8);
 
+/* afl-inproc.c (weak: absent from builds without the in-process executor) */
+u8 fuzzbiosis_last_run_hung(void) __attribute__((weak));
+
 void trap_mode_setup(afl_state_t *afl) {
   if (!afl->trap_mode) { return; }
 
@@ -350,6 +353,14 @@ u8 save_if_interesting_trap(afl_state_t *afl, void *mem, u32 len, u8 fault) {
     case FSRV_RUN_TMOUT:
 
       ++afl->total_tmouts;
+
+      /* Hard hang (in-process): afl-inproc.c has saved the input to hangs/
+         already, and the confirmation re-run below would block for the
+         whole hard limit again (or, during a hang restart, run after
+         stop_soon is set). Nothing more to do. */
+      if (fuzzbiosis_last_run_hung && fuzzbiosis_last_run_hung()) {
+        return keeping;
+      }
 
       if (afl->saved_hangs >= KEEP_UNIQUE_HANG) { return keeping; }
 
