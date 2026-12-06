@@ -1303,9 +1303,8 @@ u8 __attribute__((hot)) common_fuzz_stuff(afl_state_t *afl, u8 *out_buf,
     show_stats(afl);
   }
 
-  /* trap mode: rebuild the target without retired traps once enough new
-     coverage has accumulated (src/afl-fuzz-deinstr.c) */
-  if (unlikely(afl->trap_mode)) { maybe_deinstrument(afl); }
+  /* trap mode: the de-instrumentation check runs at the end of each queue
+     cycle (afl_advance_queue_cycle in afl-main.c), not here. */
 
   return 0;
 }

@@ -8,8 +8,9 @@
    binary; new target code means a new afl-fuzz.
 
    The harness logs every fully retired trap id to META_DATA_FILE and every
-   raised loop threshold to LOOP_THRESHOLD_FILE. Once more than DE_EDGE_MAX
-   new edges + loop buckets have been reported since the last rebuild, we:
+   raised loop threshold to LOOP_THRESHOLD_FILE. At the end of a queue
+   cycle, if more than DE_EDGE_MAX new edges + loop buckets have been
+   reported since the last rebuild, we:
 
      1. run remove_edge on the IR (drops retired traps, bakes in thresholds),
      2. compile the reduced IR,
@@ -438,30 +439,50 @@ static int deinstr_rebuild(void) {
   return 0;
 }
 
-/* Called after every fuzzing execution, from common_fuzz_stuff(). */
+/* Called once per completed queue cycle, from afl_advance_queue_cycle()
+   (afl-main.c): a rebuild never starts in the middle of a cycle. (A cycle
+   is as many queue selections as there are entries; with the weighted
+   scheduler that is not "every entry once", but it is AFL++'s own unit,
+   the one cycles_done counts.) The
+   thresholds and the start delay still apply; when they are not met, the
+   check simply waits for the next cycle. A hang restart with AFL_HANG_DEINT
+   (deinstr_on_hang) is the one exception: the process must restart then. */
 
 void maybe_deinstrument(afl_state_t *afl) {
-  if (likely(!de_enabled) ||
-      likely(de_edge_count + de_edge_loop_count <= de_edge_max) ||
-      likely(de_edge_count < 300)) {
+  if (likely(!de_enabled)) { return; }
+
+  u32 total = de_edge_count + de_edge_loop_count;
+
+  if (total <= de_edge_max || de_edge_count < 300) {
+    ACTF(
+        "Cycle %llu done: %u new edges, %u loop buckets since the last "
+        "rebuild (de-instrumentation at > %u, >= 300 edges).",
+        afl->queue_cycle - 1, de_edge_count, de_edge_loop_count, de_edge_max);
     return;
   }
 
   if (!de_on) {
     time_t current_time = time(NULL);
     double difference = difftime(current_time, de_start_up);
-    if (difference < de_run_time_to_start) { return; }
+    if (difference < de_run_time_to_start) {
+      ACTF(
+          "Cycle %llu done: de-instrumentation due (%u new), but the start "
+          "delay has %.0f s left.",
+          afl->queue_cycle - 1, total, de_run_time_to_start - difference);
+      return;
+    }
+
     de_on = 1;
   }
 
-  ACTF("De-instrumenting (%u new edges, %u loop buckets)...", de_edge_count,
-       de_edge_loop_count);
+  ACTF("Cycle %llu done: de-instrumenting (%u new edges, %u loop buckets)...",
+       afl->queue_cycle - 1, de_edge_count, de_edge_loop_count);
 
   if (deinstr_rebuild()) {
     /* This process still runs its old code, untouched. Meta/threshold files
        are NOT cleared, so the same batch plus anything new is retried. */
     WARNF("De-instrumentation failed, continuing with the current code.");
-    de_edge_max *= 2; /* don't retry on every exec */
+    de_edge_max *= 2; /* retry later with a bigger batch */
     return;
   }
 
