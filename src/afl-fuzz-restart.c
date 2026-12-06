@@ -133,7 +133,10 @@ static int rs_prepare(afl_state_t *afl, u32 de_edge_max, u8 de_on) {
   /* The environment survives execv(): it carries the restart state. */
   setenv("FUZZBIOSIS_TRAP_STATE", (char *)fn, 1);
   setenv("AFL_AUTORESUME", "1", 1);
-  if (de_on) { setenv("FUZZBIOSIS_DE_ON", "1", 1); }
+  setenv("AFL_NO_FASTRESUME", "1", 1); 
+  if (de_on) {
+    setenv("FUZZBIOSIS_DE_ON", "1", 1);
+  }
   u8 tmp[32];
   snprintf((char *)tmp, sizeof(tmp), "%u", de_edge_max);
   setenv("FUZZBIOSIS_DE_EDGE_MAX", (char *)tmp, 1);
