@@ -45,11 +45,13 @@
                           Libraries (-l...) belong in afl-fuzz-relink.sh.
      FUZZBIOSIS_ARCHIVE   fuzzbiosis-archive.sh (default: next to afl-fuzz)
      FUZZBIOSIS_RELINK    afl-fuzz-relink.sh (default: next to afl-fuzz)
-     AFL_HANG_DEINT       what a run that hits the hard hang limit does:
-                          set (not "0"): de-instrument and restart afl-fuzz;
-                          unset: resume in this process, like after a crash
-                          (see deinstr_on_hang). Read in trap mode even when
-                          de-instrumentation itself is disabled.
+     FUZZBIOSIS_STUCK_TMOUTS  timeouts in a row after which the process is
+                          taken to be stuck and is restarted (default 300:
+                          above AFL++'s TMOUT_LIMIT of 250, after which it
+                          gives up on an entry, so a longer run of timeouts
+                          spans entries and points at the process). Read
+                          in trap mode even when de-instrumentation itself
+                          is disabled.
 
    Each campaign needs its own copy of afl-fuzz as well: a rebuild replaces
    the afl-fuzz binary it runs from.
@@ -84,11 +86,14 @@ static char de_relink_tool[PATH_MAX];  /* afl-fuzz-relink.sh    */
 
 static int de_run_time_to_start = 0;
 
-/* Hard hangs (afl-inproc.c abandons the run with siglongjmp). */
-#define DE_HANG_STREAK_MAX 3  /* hangs in a row that mean "state broken"  */
-static u8  de_hang_deint;     /* AFL_HANG_DEINT: restart on every hang     */
-static u32 de_hang_streak;    /* consecutive executions that hung          */
-static u64 de_hang_last_exec; /* total_execs of the last hang             */
+/* Runs stopped at their timeout (afl-inproc.c abandons them with
+   siglongjmp). */
+static u32 de_stuck_max = 300; /* FUZZBIOSIS_STUCK_TMOUTS               */
+static u32 de_hang_streak;     /* consecutive executions that timed out */
+static u64 de_hang_last_exec;  /* total_execs of the last one           */
+
+/* afl-inproc.c (weak: absent from builds without the in-process executor) */
+void fuzzbiosis_save_last_hang(void) __attribute__((weak));
 
 /* Run a command and wait for it. 0 on success. */
 
@@ -147,11 +152,19 @@ void deinstr_setup(afl_state_t *afl) {
   /* Read before any early return below: it applies whether or not
      de-instrumentation is configured (e.g. reentrant_inproc). */
   {
-    const char *h = getenv("AFL_HANG_DEINT");
-    de_hang_deint = h && *h && strcmp(h, "0");
-    OKF("Hard hangs: %s.", de_hang_deint
-                               ? "de-instrument and restart (AFL_HANG_DEINT)"
-                               : "resume in this process");
+    const char *s = getenv("FUZZBIOSIS_STUCK_TMOUTS");
+    if (s && *s) {
+      int v = atoi(s);
+      if (v >= 3) {
+        de_stuck_max = (u32)v;
+      } else {
+        WARNF("FUZZBIOSIS_STUCK_TMOUTS=%s is below 3 - using %u.", s,
+              de_stuck_max);
+      }
+    }
+
+    OKF("Timeouts: go on in this process; restart after %u in a row.",
+        de_stuck_max);
   }
 
   if (getenv("DE_EDGE_MAX")) { de_edge_max = atoi(getenv("DE_EDGE_MAX")); }
@@ -445,8 +458,8 @@ static int deinstr_rebuild(void) {
    scheduler that is not "every entry once", but it is AFL++'s own unit,
    the one cycles_done counts.) The
    thresholds and the start delay still apply; when they are not met, the
-   check simply waits for the next cycle. A hang restart with AFL_HANG_DEINT
-   (deinstr_on_hang) is the one exception: the process must restart then. */
+   check simply waits for the next cycle. This is the only place a rebuild
+   starts: a restart after timeouts (deinstr_on_hang) never rebuilds. */
 
 void maybe_deinstrument(afl_state_t *afl) {
   if (likely(!de_enabled)) { return; }
@@ -501,23 +514,25 @@ void maybe_deinstrument(afl_state_t *afl) {
   OKF("De-instrumentation done, restarting.");
 }
 
-/* A run hit the hard hang limit (afl-inproc.c); its input is already in
-   hangs/.
+/* A run was stopped at its timeout (afl-inproc.c), the in-process
+   counterpart of the fork server killing its child. Called for every such
+   run, so the usual case must stay cheap and quiet.
 
-   AFL_HANG_DEINT unset (default): resume in this process. The run was
-   abandoned with siglongjmp, exactly like a crash: the harness sees that
+   Go on in this process. The run was abandoned with siglongjmp, exactly
+   like a crash: the harness sees that
    its last input was not reset (data_reset == 0) and resets the target's
-   files, heap, mappings and globals before the next input. The traps the
-   hung run fired are counted already (deinstr_note_run) and retired at the
-   next normal de-instrumentation. If DE_HANG_STREAK_MAX executions in a row
-   hang, the process state is taken to be broken (e.g. the target was cut
-   off inside malloc or stdio and every later run blocks on it), and it
-   falls through to the restart below.
+   files, heap, mappings and globals before the next input. The caller
+   handles the timeout as AFL++ always does (save_if_interesting keeps
+   unique hangs). The traps the run fired are counted already
+   (deinstr_note_run) and retired at the next normal de-instrumentation.
+   If de_stuck_max executions in a row time out, the process is taken to
+   be stuck (e.g. the target was cut off inside malloc or stdio and every
+   later run blocks on it), and it is restarted: the same afl-fuzz binary,
+   no rebuild (that waits for the end of a queue cycle). The traps retired
+   so far stay in the meta/threshold files for that rebuild.
 
-   AFL_HANG_DEINT set: restart on every hang. Before that, retire the traps
-   fired since the last rebuild (the hung run's included), ignoring the
-   batch size and the start delay. If the rebuild fails or there is nothing
-   to remove, the current afl-fuzz is restarted. */
+   The run that triggers the restart is saved to hangs/ here: the restart
+   sets stop_soon, so save_if_interesting() never sees it. */
 
 void deinstr_on_hang(afl_state_t *afl) {
   u64 exec = afl->fsrv.total_execs;
@@ -526,32 +541,14 @@ void deinstr_on_hang(afl_state_t *afl) {
                        : 1;
   de_hang_last_exec = exec;
 
-  if (!de_hang_deint) {
-    if (de_hang_streak < DE_HANG_STREAK_MAX) {
-      WARNF(
-          "Hang: run abandoned at the hard limit, resuming in this process "
-          "(%u in a row; AFL_HANG_DEINT=1 restarts instead).",
-          de_hang_streak);
-      return;
-    }
+  if (likely(de_hang_streak < de_stuck_max)) { return; }
 
-    WARNF(
-        "Hang: %u runs in a row hit the hard limit, the process state looks "
-        "broken - restarting.",
+  WARNF("%u runs in a row timed out: the process looks stuck - restarting.",
         de_hang_streak);
-  }
 
-  if (de_enabled && de_edge_count + de_edge_loop_count) {
-    ACTF("Hang: de-instrumenting (%u new edges, %u loop buckets)...",
-         de_edge_count, de_edge_loop_count);
-
-    if (deinstr_rebuild()) {
-      WARNF(
-          "Hang: de-instrumentation failed, restarting the current afl-fuzz.");
-    }
-  }
+  if (fuzzbiosis_save_last_hang) { fuzzbiosis_save_last_hang(); }
 
   if (fuzzbiosis_request_hang_restart(afl, de_edge_max, de_on)) {
-    FATAL("Hang: cannot restart, and the process is unusable after a hang");
+    FATAL("Timeouts: cannot restart, and the process looks stuck");
   }
 }

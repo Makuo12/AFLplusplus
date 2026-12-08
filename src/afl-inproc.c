@@ -39,19 +39,20 @@
 
    Environment:
      AFL_DEBUG_CHILD          let the target write to stdout/stderr
-     FUZZBIOSIS_HANG_TIMEOUT  hard hang limit in ms (default 60000, min 1000)
 
-   Crashes, timeouts and hangs: a fatal signal raised while the target runs
-   jumps back with siglongjmp() and the run is reported as FSRV_RUN_CRASH.
-   A run longer than the timeout (-t) is allowed to finish and is reported
-   as FSRV_RUN_TMOUT. A run longer than the hang limit (trap_hang_timeout)
-   is abandoned by the SIGALRM of the per-run timer, also as FSRV_RUN_TMOUT,
-   with fuzzbiosis_last_run_hung() set; deinstr_on_hang() then either
-   resumes (default) or restarts afl-fuzz (AFL_HANG_DEINT). A signal raised
-   while the
-   fuzzer itself runs is not caught; it gets the default action. After a
-   crash the process keeps going: if the target damaged memory or died
-   holding a libc lock, the fuzzer can misbehave later.
+   Crashes and timeouts: a fatal signal raised while the target runs jumps
+   back with siglongjmp() and the run is reported as FSRV_RUN_CRASH. Every
+   run has a timer set to its own timeout (-t while fuzzing; the longer
+   calibration and hang-confirmation timeouts where AFL++ uses them): when
+   it fires, SIGALRM abandons the run the same way and it is reported as
+   FSRV_RUN_TMOUT. That is what the fork server does when it kills the
+   child at the timeout. fuzzbiosis_last_run_hung() is then set, and
+   deinstr_on_hang() goes on in this process, or restarts it if too many
+   runs in a row time out (it looks stuck). AFL++'s usual
+   timeout handling (save_if_interesting) saves unique hangs. A signal
+   raised while the fuzzer itself runs is not caught; it gets the default
+   action. After a crash the process keeps going: if the target damaged memory
+   or died holding a libc lock, the fuzzer can misbehave later.
 
  */
 
@@ -87,14 +88,7 @@ static sigset_t              ip_base_mask; /* mask to restore after faults */
 static u8  ip_quiet; /* silence target output        */
 static s32 ip_saved_out = -1, ip_saved_err = -1, ip_devnull = -1;
 
-/* Two limits (trap mode):
-     exec_tmout (-t)    soft timeout: the run is allowed to finish, and is
-                        reported as FSRV_RUN_TMOUT if it took longer;
-     trap_hang_timeout  hard limit: SIGALRM abandons the run (siglongjmp)
-                        and it is reported as a hang. Default 60 s,
-                        FUZZBIOSIS_HANG_TIMEOUT (ms) overrides it. */
-static u32 trap_hang_timeout = 60000;
-static u8  ip_last_run_hung; /* the last run hit the hard limit */
+static u8 ip_last_run_hung; /* the last run was stopped at its timeout */
 
 static const int ip_fault_sigs[] = {SIGSEGV, SIGBUS,  SIGILL,
                                     SIGFPE,  SIGABRT, SIGALRM};
@@ -246,21 +240,6 @@ void fuzzbiosis_load(afl_forkserver_t *fsrv, char **argv, u8 debug_output) {
     }
   }
 
-  /* Hard hang limit, in ms. */
-  {
-    const char *h = getenv("FUZZBIOSIS_HANG_TIMEOUT");
-    if (h && *h) {
-      char         *end = NULL;
-      unsigned long v = strtoul(h, &end, 10);
-      if (*end || v < 1000 || v > 24UL * 60 * 60 * 1000) {
-        FATAL("inproc: FUZZBIOSIS_HANG_TIMEOUT=%s: must be 1000-86400000 ms",
-              h);
-      }
-      trap_hang_timeout = (u32)v;
-    }
-    OKF("inproc: hard hang limit %u ms.", trap_hang_timeout);
-  }
-
   ip_quiet = !debug_output;
 
   if (ip_quiet) {
@@ -299,15 +278,52 @@ void fuzzbiosis_load(afl_forkserver_t *fsrv, char **argv, u8 debug_output) {
       ip_quiet ? ", output silenced (AFL_DEBUG_CHILD shows it)" : "");
 }
 
-/* Keep the input in memory, in a buffer of exactly its size so ASan can see
-   reads past its end. */
+/* Keep a copy of the input: the target gets it as LLVMFuzzerTestOneInput's
+   data, and a hang or an exit() is saved from it.
+
+   The buffer is reused and only grows. A fresh malloc + free per input
+   costs an mmap/munmap pair and new page faults for every input above
+   glibc's mmap threshold (128 kB by default). The Fuzzbiosis harness does
+   not hand data to the target anyway: it writes it to the memfd, and the
+   target reads the file.
+
+   In an ASan build the buffer is still allocated at exactly the input's
+   size, so that a libFuzzer-style target reading data directly has reads
+   past its end caught. */
+
+#if defined(__SANITIZE_ADDRESS__)
+  #define IP_EXACT_INPUT 1
+#elif defined(__has_feature)
+  #if __has_feature(address_sanitizer)
+    #define IP_EXACT_INPUT 1
+  #endif
+#endif
+
+#ifndef IP_EXACT_INPUT
+static size_t ip_input_cap; /* allocated size of ip_input */
+#endif
 
 void __attribute__((hot)) fuzzbiosis_set_input(u8 *buf, size_t len) {
   if (unlikely(len > MAX_FILE)) { len = MAX_FILE; }
 
+#ifdef IP_EXACT_INPUT
   free(ip_input);
   ip_input = malloc(len ? len : 1);
   if (unlikely(!ip_input)) { PFATAL("inproc: malloc() failed"); }
+#else
+  if (unlikely(len > ip_input_cap || !ip_input)) {
+    /* Grow with headroom, so a run of slightly longer inputs does not
+       reallocate every time. No copy of the old contents is needed. */
+    size_t cap = len < 4096 ? 4096 : len + len / 4;
+    if (cap > MAX_FILE) { cap = MAX_FILE; }
+    if (cap < len) { cap = len; }
+    free(ip_input);
+    ip_input = malloc(cap);
+    if (unlikely(!ip_input)) { PFATAL("inproc: malloc() failed"); }
+    ip_input_cap = cap;
+  }
+#endif
+
   if (len) { memcpy(ip_input, buf, len); }
   ip_input_len = len;
 }
@@ -320,17 +336,18 @@ static inline u64 ip_now_ms(void) {
   return (u64)ts.tv_sec * 1000 + (u64)ts.tv_nsec / 1000000;
 }
 
-/* Did the last run hit the hard hang limit? For the caller that will
-   trigger de-instrumentation and a restart. */
+/* Was the last run stopped at its timeout (abandoned with siglongjmp)?
+   fuzz_run_target() then calls deinstr_on_hang(). */
 
 u8 fuzzbiosis_last_run_hung(void) {
   return ip_last_run_hung;
 }
 
-/* Write the input of a run abandoned at the hard limit to hangs/. Done
-   here, not in save_if_interesting(), so every hang is saved, whichever
-   caller ran it (fuzzing, calibration, trimming, sync). Same file name as
-   AFL++'s hangs, capped by KEEP_UNIQUE_HANG. */
+/* Write the input of the last run to hangs/. Same file name as AFL++'s
+   hangs, capped by KEEP_UNIQUE_HANG. Only for a run that ends in a restart
+   (fuzzbiosis_save_last_hang, called by deinstr_on_hang): the restart sets
+   stop_soon, so save_if_interesting() never sees that run. Every other
+   timeout goes through AFL++'s normal handling. */
 
 static void ip_save_hang(afl_state_t *afl) {
   if (afl->saved_hangs >= KEEP_UNIQUE_HANG) { return; }
@@ -359,28 +376,29 @@ static void ip_save_hang(afl_state_t *afl) {
   afl->last_hang_time = get_cur_time();
 }
 
+void fuzzbiosis_save_last_hang(void) {
+  if (ip_afl) { ip_save_hang(ip_afl); }
+}
+
 /* Run one input. Same bookkeeping as the forkserver version: clear the map,
    count the execution, set last_run_timed_out / last_kill_signal /
    child_status, return OK / TMOUT / CRASH.
 
-   timeout is the soft limit, checked after the run; hang_timeout is the
-   hard limit, enforced by the SIGALRM timer. Order of the verdicts:
-   hang, then crash, then soft timeout. */
+   timeout (ms) is enforced by the SIGALRM timer: the run is stopped when
+   it fires, as the fork server kills its child. Order of the verdicts:
+   timeout, then crash, then a run that finished just past the limit. */
 
 fsrv_run_result_t __attribute__((hot)) fuzzbiosis_run_target(
-    afl_forkserver_t *fsrv, u32 timeout, u32 hang_timeout) {
+    afl_forkserver_t *fsrv, u32 timeout) {
   static const struct itimerval disarm = {{0, 0}, {0, 0}};
 
   if (unlikely(!ip_loaded)) {
     FATAL("inproc: target run before it was loaded");
   }
 
-  /* The hard limit must stay above the soft one, or every slow run would
-     be abandoned as a hang (e.g. -t above 60 s). */
-  if (unlikely(hang_timeout <= timeout)) { hang_timeout = timeout * 2; }
+  if (unlikely(!timeout)) { timeout = 1; } /* 0 would disarm the timer */
 
-  struct itimerval arm = {{0, 0},
-                          {hang_timeout / 1000, (hang_timeout % 1000) * 1000}};
+  struct itimerval arm = {{0, 0}, {timeout / 1000, (timeout % 1000) * 1000}};
 
   memset(fsrv->trace_bits, 0, fsrv->map_size);
   fsrv->last_run_timed_out = 0;
@@ -416,13 +434,12 @@ fsrv_run_result_t __attribute__((hot)) fuzzbiosis_run_target(
   fsrv->total_execs++;
   MEM_BARRIER();
 
-  /* 1. Hang: the hard limit fired and the run was abandoned. */
+  /* 1. Timeout: the timer fired and the run was stopped. */
   if (unlikely(ip_fault == SIGALRM)) {
-    /* fuzz_run_target() sees the flag and calls deinstr_on_hang(): resume
+    /* fuzz_run_target() sees the flag and calls deinstr_on_hang(): go on
        (the harness resets the target before the next input, as after a
-       crash), or de-instrument and restart with AFL_HANG_DEINT. */
+       crash), or restart if the process looks stuck. */
     ip_last_run_hung = 1;
-    ip_save_hang(ip_afl);
     fsrv->last_run_timed_out = 1;
     fsrv->last_kill_signal = fsrv->child_kill_signal;
     fsrv->child_status = fsrv->child_kill_signal; /* WIFSIGNALED form */
@@ -436,8 +453,8 @@ fsrv_run_result_t __attribute__((hot)) fuzzbiosis_run_target(
     return FSRV_RUN_CRASH;
   }
 
-  /* 3. Soft timeout: the run completed, but took too long. Its trap
-     counters are complete. */
+  /* 3. The run finished, but just past the limit (timer granularity). Its
+     trap counters are complete. */
   if (unlikely(elapsed_ms > timeout)) {
     fsrv->last_run_timed_out = 1;
     fsrv->last_kill_signal = fsrv->child_kill_signal;
@@ -548,7 +565,7 @@ void __attribute__((hot)) afl_fsrv_write_to_testcase(afl_forkserver_t *fsrv,
 fsrv_run_result_t __attribute__((hot)) afl_fsrv_run_target(
     afl_forkserver_t *fsrv, u32 timeout, volatile u8 *stop_soon_p) {
   (void)stop_soon_p;
-  return fuzzbiosis_run_target(fsrv, timeout, trap_hang_timeout);
+  return fuzzbiosis_run_target(fsrv, timeout);
 }
 
 /* No process to stop. */

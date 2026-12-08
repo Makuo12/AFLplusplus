@@ -23,8 +23,16 @@ void fuzzbiosis_load(afl_forkserver_t *fsrv, char **argv, u8 debug_output);
 void fuzzbiosis_set_input(u8 *buf, size_t len);
 
 /* Run the current input through the target: FSRV_RUN_OK, FSRV_RUN_TMOUT
-   or FSRV_RUN_CRASH, with the same bookkeeping as the forkserver. */
-fsrv_run_result_t fuzzbiosis_run_target(afl_forkserver_t *fsrv, u32 timeout, u32 hang_timeout);
+   or FSRV_RUN_CRASH, with the same bookkeeping as the forkserver. The run
+   is stopped when timeout (ms) expires, as the fork server kills its child. */
+fsrv_run_result_t fuzzbiosis_run_target(afl_forkserver_t *fsrv, u32 timeout);
+
+/* Was the last run stopped at its timeout? */
+u8 fuzzbiosis_last_run_hung(void);
+
+/* Save the last run's input to hangs/ (for a timeout that ends in a
+   restart, which save_if_interesting never sees). */
+void fuzzbiosis_save_last_hang(void);
 
 /* ---- src/afl-fuzz-restart.c -------------------------------------------- */
 
