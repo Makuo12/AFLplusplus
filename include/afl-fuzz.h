@@ -720,6 +720,7 @@ typedef struct afl_state {
       score_changed,         /* Scoring for favorites changed?   */
       trap_mode,             /* Trap-based instrumentation       */
       trap_seen_cov,         /* any trap ever reported?          */
+      trap_det_mode,         /* trap: det style (TRAP_DET_*)     */
       resuming_fuzz,         /* Resuming an older fuzzing job?   */
       timeout_given,         /* Specific timeout given?          */
       not_on_tty,            /* stdout is not a tty              */
@@ -1475,6 +1476,7 @@ void cull_queue_trap(afl_state_t *);
 u32  calculate_score_trap(afl_state_t *, struct queue_entry *);
 u8   trap_is_heavy_entry(afl_state_t *, struct queue_entry *);
 u8   trap_log_due(void);
+u8   trap_find_critical_bytes(afl_state_t *, u8 *, u32);
 /* De-instrumentation (trap mode), src/afl-fuzz-deinstr.c */
 void deinstr_setup(afl_state_t *);
 void deinstr_note_run(afl_state_t *afl);

@@ -129,6 +129,16 @@ static inline void afl_advance_queue_cycle(afl_state_t *afl) {
   }
 
   ++afl->queue_cycle;
+
+  /* trap mode: de-instrument only between cycles, once one has finished
+     (the first increment only starts cycle 1). The usual edge / start-time
+     thresholds in maybe_deinstrument() still apply. */
+  if (unlikely(afl->trap_mode) && afl->queue_cycle > 1) {
+
+    maybe_deinstrument(afl);
+
+  }
+
   if (afl->afl_env.afl_no_ui) {
 
     ACTF("Entering queue cycle %llu\n", afl->queue_cycle);

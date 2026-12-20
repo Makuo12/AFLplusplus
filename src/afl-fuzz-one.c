@@ -326,6 +326,7 @@ u8 fuzz_one(afl_state_t *afl) {
   u8 *in_buf, *out_buf, *orig_in, *ex_tmp;
   u64 havoc_queued = 0, orig_hit_cnt, new_hit_cnt = 0, prev_cksum, _prev_cksum;
   u8  trap_heavy = 0; /* trap mode: heavy entry?    */
+  u8  trap_crit = 0;  /* trap: critical pass ran    */
   u32 trap_items_at_start = afl->queued_items;
   u32 splice_cycle = 0, perf_score = 100, orig_perf;
 
@@ -741,7 +742,48 @@ u8 fuzz_one(afl_state_t *afl) {
            afl->queue_cur->vp_only &&
            vp_queue_has_unresolved_work(afl->queue_cur));
 
-  if (!afl->skip_deterministic && !vp_skip_det_candidate) {
+  if (unlikely(afl->trap_mode)) {
+
+    /* Trap mode never runs skipdet (it compares traces). Same entry gate as
+       below, checked first so the critical pass isn't wasted on entries
+       that won't get deterministic stages anyway. */
+    u32 trap_det_min = afl->queue_cur->depth * 30 <= afl->havoc_max_mult * 100
+                           ? afl->queue_cur->depth * 30
+                           : afl->havoc_max_mult * 100;
+    u8  trap_det_ok = !afl->skip_deterministic &&
+                     !afl->queue_cur->passed_det && !vp_skip_det_candidate &&
+                     perf_score >= trap_det_min;
+
+    if (trap_det_ok && afl->trap_det_mode == TRAP_DET_CRITICAL) {
+
+      /* CRITICAL: walking 8-bit flip over every byte marks the critical
+         chunks; later stages only touch those (src/afl-fuzz-trap.c). */
+      if (trap_find_critical_bytes(afl, out_buf, len)) { goto abandon_entry; }
+      skip_eff_map = afl->queue_cur->skipdet_e->skip_eff_map;
+      trap_crit = 1;
+
+    } else if (trap_det_ok && afl->trap_det_mode == TRAP_DET_PLAIN) {
+
+      /* PLAIN: every byte is effective, like classic AFL without an
+         effector map. */
+
+      static u8 *trap_all_eff;
+      static u32 trap_all_eff_len;
+      u32        eff_bytes = (len + 7) >> 3;
+
+      if (eff_bytes > trap_all_eff_len) {
+
+        trap_all_eff = ck_realloc(trap_all_eff, eff_bytes);
+        memset(trap_all_eff, 0xff, eff_bytes);
+        trap_all_eff_len = eff_bytes;
+
+      }
+
+      skip_eff_map = trap_all_eff;
+
+    }
+
+  } else if (!afl->skip_deterministic && !vp_skip_det_candidate) {
 
     if (!skip_deterministic_stage(afl, in_buf, out_buf, len)) {
 
@@ -761,9 +803,15 @@ u8 fuzz_one(afl_state_t *afl) {
      deterministic stage. */
 
   if (likely(afl->skip_deterministic) ||
-      likely(!afl->queue_cur->skipdet_e->done_eff) ||
+      (likely(!afl->trap_mode) &&
+       (likely(!afl->queue_cur->skipdet_e->done_eff) ||
+        likely(!afl->queue_cur->skipdet_e->quick_eff_bytes))) ||
+      (unlikely(afl->trap_mode) &&
+       (afl->trap_det_mode == TRAP_DET_OFF ||
+        (afl->trap_det_mode == TRAP_DET_CRITICAL &&
+         (!trap_crit || !afl->queue_cur->skipdet_e->done_eff ||
+          !afl->queue_cur->skipdet_e->quick_eff_bytes)))) ||
       likely(afl->queue_cur->passed_det) || likely(vp_skip_det_candidate) ||
-      likely(!afl->queue_cur->skipdet_e->quick_eff_bytes) ||
       likely(perf_score <
              (afl->queue_cur->depth * 30 <= afl->havoc_max_mult * 100
                   ? afl->queue_cur->depth * 30
@@ -809,11 +857,21 @@ u8 fuzz_one(afl_state_t *afl) {
 
   orig_hit_cnt = afl->queued_items + afl->saved_crashes;
 
-  /* Get a clean cksum. */
+  /* Get a clean cksum. Trap mode: traces aren't repeatable, so there is
+     no checksum to compare and no auto-dictionary to build. */
 
-  if (common_fuzz_stuff(afl, out_buf, len)) { goto abandon_entry; }
+  if (likely(!afl->trap_mode)) {
 
-  prev_cksum = hash64(afl->fsrv.trace_bits, afl->fsrv.map_size, HASH_CONST);
+    if (common_fuzz_stuff(afl, out_buf, len)) { goto abandon_entry; }
+
+    prev_cksum = hash64(afl->fsrv.trace_bits, afl->fsrv.map_size, HASH_CONST);
+
+  } else {
+
+    prev_cksum = 0;
+
+  }
+
   _prev_cksum = prev_cksum;
 
   /* Now flip bits. */
@@ -864,7 +922,8 @@ u8 fuzz_one(afl_state_t *afl) {
 
       */
 
-    if (!afl->non_instrumented_mode && (afl->stage_cur & 7) == 7) {
+    if (!afl->non_instrumented_mode && likely(!afl->trap_mode) &&
+        (afl->stage_cur & 7) == 7) {
 
       u64 cksum = hash64(afl->fsrv.trace_bits, afl->fsrv.map_size, HASH_CONST);
 
@@ -1016,7 +1075,8 @@ u8 fuzz_one(afl_state_t *afl) {
 
   afl->stage_name = "bitflip 8/8";
   afl->stage_short = "flip8";
-  afl->stage_max = len;
+  /* trap critical style: the critical pass already flipped every byte. */
+  afl->stage_max = unlikely(trap_crit) ? 0 : len;
 
   orig_hit_cnt = new_hit_cnt;
   prev_cksum = _prev_cksum;

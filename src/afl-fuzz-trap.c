@@ -37,10 +37,37 @@ void trap_mode_setup(afl_state_t *afl) {
   }
   afl->saved_schedule = afl->schedule;
 
-  /* -D uses an effector map built by comparing traces. */
-  if (!afl->skip_deterministic) {
-    WARNF("AFL_TRAP_MODE: deterministic stages (-D) disabled");
-    afl->skip_deterministic = 1;
+  /* Deterministic stages: AFL++'s skipdet builds its effector map by
+     comparing traces, which traps cannot give. AFL_TRAP_DET picks a
+     trace-free style instead; -z still turns them off. */
+  if (afl->skip_deterministic) {
+    afl->trap_det_mode = TRAP_DET_OFF;
+
+  } else {
+    u8 *det = get_afl_env("AFL_TRAP_DET");
+    if (!det || !*det || !strcasecmp((char *)det, "plain") ||
+        !strcmp((char *)det, "1")) {
+      afl->trap_det_mode = TRAP_DET_PLAIN;
+
+    } else if (!strcasecmp((char *)det, "critical") ||
+               !strcmp((char *)det, "2")) {
+      afl->trap_det_mode = TRAP_DET_CRITICAL;
+
+    } else if (!strcasecmp((char *)det, "off") || !strcmp((char *)det, "0")) {
+      afl->trap_det_mode = TRAP_DET_OFF;
+
+    } else {
+      FATAL("AFL_TRAP_DET must be plain, critical or off");
+    }
+
+    if (afl->trap_det_mode == TRAP_DET_OFF) {
+      afl->skip_deterministic = 1;
+
+    } else {
+      OKF("AFL_TRAP_MODE: deterministic stages on (style: %s)",
+          afl->trap_det_mode == TRAP_DET_CRITICAL ? "critical bytes"
+                                                  : "plain, every byte");
+    }
   }
 
   afl->disable_trim = 1;                    /* trim compares checksums  */
@@ -651,4 +678,93 @@ u8 trap_log_due(void) {
   if (last_ms && now - last_ms < TRAP_LOG_INTERVAL_MS) { return 0; }
   last_ms = now;
   return 1;
+}
+/* AFL_TRAP_DET=critical: the critical-byte pass.
+
+   Walking 8-bit flip (xor 0xff) over every byte of the current entry. If a
+   flip makes the harness report traps it had never seen (trap_virgin_count
+   goes up), that byte is marked critical (TRAP_CRIT_CHUNK > 1 would also
+   mark the rest of its aligned chunk). Only critical bytes get the
+   remaining deterministic stages. The result goes into the entry's
+   skipdet_e->skip_eff_map (skipdet itself never runs in trap mode), which
+   the remaining deterministic stages already honour.
+
+   This pass IS the "bitflip 8/8" stage for this entry, so fuzz_one skips
+   that stage afterwards. It is resumable: if the det time / exec cap hits,
+   the cursor is kept in skipdet_e->eff_cursor and the next visit continues
+   from there.
+
+   Returns 1 if the run was aborted (common_fuzz_stuff said stop / skip),
+   else 0. skipdet_e->done_eff is set once every byte has been flipped. */
+
+u8 trap_find_critical_bytes(afl_state_t *afl, u8 *out_buf, u32 len) {
+  struct skipdet_entry *e = afl->queue_cur->skipdet_e;
+
+  if (e->done_eff) { return 0; }
+
+  if (!e->skip_eff_map) {
+    e->skip_eff_map = (u8 *)ck_alloc((len + 7) >> 3);
+    e->eff_cursor = 0;
+    e->quick_eff_bytes = 0;
+  }
+
+  u8 *crit = e->skip_eff_map;
+  u64 orig_hit_cnt = afl->queued_items + afl->saved_crashes;
+  u64 before_execs = afl->fsrv.total_execs;
+  u8  ret = 0;
+
+  afl->stage_name = "critical 8/8";
+  afl->stage_short = "crit8";
+  afl->stage_max = len;
+  afl->stage_val_type = STAGE_VAL_NONE;
+
+  for (afl->stage_cur = e->eff_cursor; afl->stage_cur < len;
+       ++afl->stage_cur) {
+    u32 pos = afl->stage_cur;
+    afl->stage_cur_byte = pos;
+
+    if (is_det_timeout(afl, 1)) { break; }
+
+    u64 before_cov = afl->trap_virgin_count;
+
+    out_buf[pos] ^= 0xFF;
+
+#ifdef INTROSPECTION
+    snprintf(afl->mutation, sizeof(afl->mutation), "%s CRIT_FLIP8-%u",
+             afl->queue_cur->fname, pos);
+#endif
+
+    if (common_fuzz_stuff(afl, out_buf, len)) {
+      out_buf[pos] ^= 0xFF;
+      ret = 1;
+      break;
+    }
+
+    out_buf[pos] ^= 0xFF;
+
+    if (afl->trap_virgin_count > before_cov) {
+      u32 start = pos & ~(u32)(TRAP_CRIT_CHUNK - 1);
+      u32 end = start + TRAP_CRIT_CHUNK;
+      if (end > len) { end = len; }
+
+      for (u32 j = start; j < end; ++j) {
+        if (!bitmap_read(crit, j)) {
+          bitmap_set(crit, j);
+          ++e->quick_eff_bytes;
+        }
+      }
+    }
+  }
+
+  e->eff_cursor = afl->stage_cur;
+  if (!ret && afl->stage_cur >= len) {
+    e->done_eff = 1;
+    e->eff_cursor = 0;
+  }
+
+  afl->stage_finds[STAGE_FLIP8] +=
+      afl->queued_items + afl->saved_crashes - orig_hit_cnt;
+  afl->stage_cycles[STAGE_FLIP8] += afl->fsrv.total_execs - before_execs;
+
+  return ret;
 }

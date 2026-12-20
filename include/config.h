@@ -623,6 +623,21 @@ We add 4 byte for one u32 length field. */
 
 #define TRAP_NEW_LOOPHDR_IDX 1 /* loop header hit for the first time */
 
+/* Trap deterministic styles (AFL_TRAP_DET). With traps, a trace can't be
+   compared between runs, so no effector map / auto-dict is built.
+   PLAIN:    run every det stage on every byte (classic AFL, no skipdet).
+   CRITICAL: walking 8-bit flip over every byte first; a byte whose flip
+             finds new traps is marked critical. Only critical bytes get the
+             remaining det stages; every other byte is skipped. */
+#define TRAP_DET_OFF 0
+#define TRAP_DET_PLAIN 1
+#define TRAP_DET_CRITICAL 2
+/* Bytes marked per critical hit: 1 = only the byte itself. Set to a power
+   of 2 (e.g. 8) to also mark the rest of its aligned chunk. */
+#ifndef TRAP_CRIT_CHUNK
+  #define TRAP_CRIT_CHUNK 1
+#endif
+
 /* Trap CULL */
 /* Favored-set culling (cull_queue_trap): cutoff = mean + K * sd of
    W_TIME*ln(exec_us+1) + W_LEN*ln(len+1) [+ ln(NEWCOV_BONUS) if +cov]. */

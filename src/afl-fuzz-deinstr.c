@@ -333,7 +333,8 @@ static void clear_file(const u8 *path) {
   close(fd);
 }
 
-/* Called after every fuzzing execution, from common_fuzz_stuff(). */
+/* Called once per finished queue cycle, from afl_advance_queue_cycle()
+   (src/afl-main.c), never in the middle of a cycle. */
 
 void maybe_deinstrument(afl_state_t *afl) {
   if (likely(!de_enabled) || likely(de_edge_count + de_edge_loop_count <= de_edge_max) || likely(de_edge_count < 300)) {
