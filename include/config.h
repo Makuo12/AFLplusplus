@@ -628,14 +628,15 @@ We add 4 byte for one u32 length field. */
    PLAIN:    run every det stage on every byte (classic AFL, no skipdet).
    CRITICAL: walking 8-bit flip over every byte first; a byte whose flip
              finds new traps is marked critical. Only critical bytes get the
-             remaining det stages; every other byte is skipped. */
+             remaining det stages; every other byte is skipped.
+             AFL_TRAP_DET=critical_chunk also marks the TRAP_CRIT_NEXT bytes
+             after each critical byte (AFL_TRAP_CRIT_NEXT overrides). */
 #define TRAP_DET_OFF 0
 #define TRAP_DET_PLAIN 1
 #define TRAP_DET_CRITICAL 2
-/* Bytes marked per critical hit: 1 = only the byte itself. Set to a power
-   of 2 (e.g. 8) to also mark the rest of its aligned chunk. */
-#ifndef TRAP_CRIT_CHUNK
-  #define TRAP_CRIT_CHUNK 1
+/* critical_chunk: bytes after a critical byte that are marked with it. */
+#ifndef TRAP_CRIT_NEXT
+  #define TRAP_CRIT_NEXT 8
 #endif
 
 /* Trap CULL */

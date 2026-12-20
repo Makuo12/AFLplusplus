@@ -52,21 +52,41 @@ void trap_mode_setup(afl_state_t *afl) {
     } else if (!strcasecmp((char *)det, "critical") ||
                !strcmp((char *)det, "2")) {
       afl->trap_det_mode = TRAP_DET_CRITICAL;
+      afl->trap_crit_next = 0;
+
+    } else if (!strcasecmp((char *)det, "critical_chunk") ||
+               !strcmp((char *)det, "3")) {
+      afl->trap_det_mode = TRAP_DET_CRITICAL;
+      afl->trap_crit_next = TRAP_CRIT_NEXT;
+      u8 *nx = get_afl_env("AFL_TRAP_CRIT_NEXT");
+      if (nx && *nx) {
+        char *end;
+        long  v = strtol((char *)nx, &end, 10);
+        if (*end || v < 0 || v > 4096) {
+          FATAL("AFL_TRAP_CRIT_NEXT must be a number from 0 to 4096");
+        }
+        afl->trap_crit_next = (u32)v;
+      }
 
     } else if (!strcasecmp((char *)det, "off") || !strcmp((char *)det, "0")) {
       afl->trap_det_mode = TRAP_DET_OFF;
 
     } else {
-      FATAL("AFL_TRAP_DET must be plain, critical or off");
+      FATAL("AFL_TRAP_DET must be plain, critical, critical_chunk or off");
     }
 
     if (afl->trap_det_mode == TRAP_DET_OFF) {
       afl->skip_deterministic = 1;
 
     } else {
-      OKF("AFL_TRAP_MODE: deterministic stages on (style: %s)",
-          afl->trap_det_mode == TRAP_DET_CRITICAL ? "critical bytes"
-                                                  : "plain, every byte");
+      if (afl->trap_det_mode == TRAP_DET_CRITICAL) {
+        OKF("AFL_TRAP_MODE: deterministic stages on (style: critical bytes, "
+            "+%u following bytes each)",
+            afl->trap_crit_next);
+      } else {
+        OKF("AFL_TRAP_MODE: deterministic stages on (style: plain, every "
+            "byte)");
+      }
     }
   }
 
@@ -683,9 +703,10 @@ u8 trap_log_due(void) {
 
    Walking 8-bit flip (xor 0xff) over every byte of the current entry. If a
    flip makes the harness report traps it had never seen (trap_virgin_count
-   goes up), that byte is marked critical (TRAP_CRIT_CHUNK > 1 would also
-   mark the rest of its aligned chunk). Only critical bytes get the
-   remaining deterministic stages. The result goes into the entry's
+   goes up), that byte is marked critical, plus the afl->trap_crit_next
+   bytes after it (0 for AFL_TRAP_DET=critical, TRAP_CRIT_NEXT for
+   critical_chunk). Only critical bytes get the remaining deterministic
+   stages. The result goes into the entry's
    skipdet_e->skip_eff_map (skipdet itself never runs in trap mode), which
    the remaining deterministic stages already honour.
 
@@ -743,11 +764,10 @@ u8 trap_find_critical_bytes(afl_state_t *afl, u8 *out_buf, u32 len) {
     out_buf[pos] ^= 0xFF;
 
     if (afl->trap_virgin_count > before_cov) {
-      u32 start = pos & ~(u32)(TRAP_CRIT_CHUNK - 1);
-      u32 end = start + TRAP_CRIT_CHUNK;
-      if (end > len) { end = len; }
+      u32 end = pos + 1 + afl->trap_crit_next;
+      if (end > len || end < pos) { end = len; }
 
-      for (u32 j = start; j < end; ++j) {
+      for (u32 j = pos; j < end; ++j) {
         if (!bitmap_read(crit, j)) {
           bitmap_set(crit, j);
           ++e->quick_eff_bytes;
