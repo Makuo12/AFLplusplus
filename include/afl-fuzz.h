@@ -297,6 +297,8 @@ struct queue_entry {
       tightness_novel,  /* min-slack on inequality cmp; keep fav'ed */
       trap_productive;  /* trap mode: last fuzz_one found something */
 
+  u32 trap_new_traps;  /* trap: new traps hit when found  */
+
   u32 bitmap_size,                      /* Number of bits set in bitmap     */
 #ifdef INTROSPECTION
       stats_selected,                   /* stats: how often selected        */
@@ -883,6 +885,10 @@ typedef struct afl_state {
   u32 *trap_virgin_bits;   /* trap mode: harness-owned virgin  */
   u64  trap_virgin_count;  /* trap ids ever reported (edges)  */
   u32  trap_crit_next;     /* trap critical: bytes after a hit */
+  double trap_det_thr;      /* trap critical: seed selection threshold */
+  u64    trap_det_last_ms;  /* time of last seed selection / decay */
+  u64    trap_det_decay_ms; /* AFL_TRAP_DET_DECAY_MIN, in ms        */
+  u32    trap_det_div;      /* AFL_TRAP_DET_DIV                     */
 
   u64 total_bitmap_size,                /* Total bit count for all bitmaps  */
       total_bitmap_entries;             /* Number of bitmaps counted        */
@@ -1478,6 +1484,8 @@ u32  calculate_score_trap(afl_state_t *, struct queue_entry *);
 u8   trap_is_heavy_entry(afl_state_t *, struct queue_entry *);
 u8   trap_log_due(void);
 u8   trap_find_critical_bytes(afl_state_t *, u8 *, u32);
+u8   trap_should_det_fuzz(afl_state_t *, struct queue_entry *);
+void trap_det_log(afl_state_t *, const char *, ...);
 /* De-instrumentation (trap mode), src/afl-fuzz-deinstr.c */
 void deinstr_setup(afl_state_t *);
 void deinstr_note_run(afl_state_t *afl);

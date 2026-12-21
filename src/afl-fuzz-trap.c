@@ -6,6 +6,7 @@
    repeatable traces: a trap fires once per session, so later runs of the
    same input see nothing. */
 #include <math.h>
+#include <stdarg.h>
 
 void mark_as_redundant(afl_state_t *, struct queue_entry *, u8);
 
@@ -75,14 +76,42 @@ void trap_mode_setup(afl_state_t *afl) {
       FATAL("AFL_TRAP_DET must be plain, critical, critical_chunk or off");
     }
 
+    if (afl->trap_det_mode == TRAP_DET_CRITICAL) {
+      afl->trap_det_div = TRAP_DET_DIV;
+      afl->trap_det_decay_ms = (u64)TRAP_DET_DECAY_MIN * 60 * 1000;
+
+      u8 *dv = get_afl_env("AFL_TRAP_DET_DIV");
+      if (dv && *dv) {
+        char *end;
+        long  v = strtol((char *)dv, &end, 10);
+        if (*end || v < 1 || v > 1000000) {
+          FATAL("AFL_TRAP_DET_DIV must be a number from 1 to 1000000");
+        }
+        afl->trap_det_div = (u32)v;
+      }
+
+      u8 *dm = get_afl_env("AFL_TRAP_DET_DECAY_MIN");
+      if (dm && *dm) {
+        char  *end;
+        double v = strtod((char *)dm, &end);
+        if (*end || !(v > 0) || v > 100000) {
+          FATAL("AFL_TRAP_DET_DECAY_MIN must be a number of minutes > 0");
+        }
+        afl->trap_det_decay_ms = (u64)(v * 60 * 1000);
+        if (!afl->trap_det_decay_ms) { afl->trap_det_decay_ms = 1; }
+      }
+    }
+
     if (afl->trap_det_mode == TRAP_DET_OFF) {
       afl->skip_deterministic = 1;
 
     } else {
       if (afl->trap_det_mode == TRAP_DET_CRITICAL) {
         OKF("AFL_TRAP_MODE: deterministic stages on (style: critical bytes, "
-            "+%u following bytes each)",
-            afl->trap_crit_next);
+            "+%u following bytes each; seed threshold 1/%u of first seed, "
+            "x0.75 every %.1f min without a selection)",
+            afl->trap_crit_next, afl->trap_det_div,
+            afl->trap_det_decay_ms / 60000.0);
       } else {
         OKF("AFL_TRAP_MODE: deterministic stages on (style: plain, every "
             "byte)");
@@ -231,6 +260,13 @@ u8 calibrate_case_trap(afl_state_t *afl, struct queue_entry *q, u8 *use_mem,
       u32 c = trap_count_bytes(afl);
       if (!cov_cnt) { cov_cnt = c; } /* seeds: stage 0 is the real run */
 
+      /* Seeds (no prior novelty): the new traps of this first run are the
+         seed's own discovery, used by trap_should_det_fuzz(). */
+      if (!prior_cnt && !q->trap_new_traps) {
+        u32 *t = (u32 *)afl->fsrv.trace_bits;
+        q->trap_new_traps = t[TRAP_NEW_EDGE_IDX] + t[TRAP_NEW_LOOP_IDX];
+      }
+
       if (cov_cnt) {
         afl->trap_seen_cov = 1;
 
@@ -324,6 +360,11 @@ u8 save_if_interesting_trap(afl_state_t *afl, void *mem, u32 len, u8 fault) {
       return 0;
     }
 
+    /* How many traps this run hit for the first time (edges + loop
+       buckets), read before calibration re-runs the target. */
+    u32 *trap_t = (u32 *)afl->fsrv.trace_bits;
+    u32  new_traps = trap_t[TRAP_NEW_EDGE_IDX] + trap_t[TRAP_NEW_LOOP_IDX];
+
     afl->bitmap_changed = 1;
     afl->last_edge_time = get_cur_time(); /* for the UI / stats */
     afl->last_edge_execs = afl->fsrv.total_execs;
@@ -353,6 +394,7 @@ u8 save_if_interesting_trap(afl_state_t *afl, void *mem, u32 len, u8 fault) {
     trap_write_file(afl, queue_fn, mem, len);
 
     u8 file_modified = add_to_queue(afl, queue_fn, len, 0);
+    afl->queue_top->trap_new_traps = new_traps;
 
     if (hnb == 2) {
       afl->queue_top->has_new_cov = 1;
@@ -782,9 +824,96 @@ u8 trap_find_critical_bytes(afl_state_t *afl, u8 *out_buf, u32 len) {
     e->eff_cursor = 0;
   }
 
+  trap_det_log(afl,
+               "critpass id=%u len=%u done=%u stopped_at=%u critical=%u "
+               "execs=%llu finds=%llu",
+               afl->queue_cur->id, len, (u32)e->done_eff, e->eff_cursor,
+               e->quick_eff_bytes,
+               (unsigned long long)(afl->fsrv.total_execs - before_execs),
+               (unsigned long long)(afl->queued_items + afl->saved_crashes -
+                                    orig_hit_cnt));
+
   afl->stage_finds[STAGE_FLIP8] +=
       afl->queued_items + afl->saved_crashes - orig_hit_cnt;
   afl->stage_cycles[STAGE_FLIP8] += afl->fsrv.total_execs - before_execs;
 
   return ret;
+}
+
+/* Critical styles: one line per event in <out>/trap_det_log, so the
+   seed selection can be tuned from a run (CSV-like, "key=value" fields).
+   Opened on first use: afl->out_dir is final by then. */
+
+void trap_det_log(afl_state_t *afl, const char *fmt, ...) {
+  static FILE *f;
+
+  if (!f) {
+    u8 *fn = alloc_printf("%s/trap_det_log", afl->out_dir);
+    f = fopen((char *)fn, "a");
+    ck_free(fn);
+    if (!f) { return; }
+  }
+
+  fprintf(f, "%llu ",
+          (unsigned long long)(get_cur_time() - afl->start_time) / 1000);
+  va_list ap;
+  va_start(ap, fmt);
+  vfprintf(f, fmt, ap);
+  va_end(ap);
+  fputc('\n', f);
+  fflush(f);
+}
+
+/* AFL_TRAP_DET=critical / critical_chunk: which seeds get the critical pass
+   and the deterministic stages. Same idea as MendelFuzz's should_det_fuzz()
+   (afl-fuzz-skipdet.c), with the seed's own new-trap count in place of the
+   trace bits no det-fuzzed seed has covered yet (traps can't be re-read):
+
+     - only favored seeds;
+     - only if the seed hit at least trap_det_thr new traps when it was
+       found. The threshold starts at 1/trap_det_div of the first
+       candidate's count and drops by x0.75 after every trap_det_decay_ms
+       in which no seed was selected (MendelFuzz uses 1/20 and 9M execs;
+       time-based here because trap targets can be slow).
+
+   Caller checks passed_det, -z and the score gate. Every decision is
+   written to <out>/trap_det_log (time in seconds since start). */
+
+u8 trap_should_det_fuzz(afl_state_t *afl, struct queue_entry *q) {
+  u64 now = get_cur_time();
+
+  if (!q->favored || !q->trap_new_traps) {
+    trap_det_log(afl, "check id=%u new_traps=%u len=%u favored=%u thr=%.1f "
+                 "selected=0",
+                 q->id, q->trap_new_traps, q->len, (u32)q->favored,
+                 afl->trap_det_thr);
+    return 0;
+  }
+
+  if (!afl->trap_det_last_ms) { afl->trap_det_last_ms = now; }
+
+  while (afl->trap_det_thr >= 2 &&
+         now - afl->trap_det_last_ms >= afl->trap_det_decay_ms) {
+    double old = afl->trap_det_thr;
+    afl->trap_det_thr *= 0.75;
+    afl->trap_det_last_ms += afl->trap_det_decay_ms;
+    trap_det_log(afl, "decay thr=%.1f->%.1f", old, afl->trap_det_thr);
+  }
+
+  if (!afl->trap_det_thr) {
+    afl->trap_det_thr = q->trap_new_traps / afl->trap_det_div +
+                        !!(q->trap_new_traps % afl->trap_det_div);
+    trap_det_log(afl, "init thr=%.1f from id=%u new_traps=%u div=%u",
+                 afl->trap_det_thr, q->id, q->trap_new_traps,
+                 afl->trap_det_div);
+  }
+
+  u8 sel = q->trap_new_traps >= afl->trap_det_thr;
+  if (sel) { afl->trap_det_last_ms = now; }
+
+  trap_det_log(afl, "check id=%u new_traps=%u len=%u favored=1 thr=%.1f "
+               "selected=%u",
+               q->id, q->trap_new_traps, q->len, afl->trap_det_thr, (u32)sel);
+
+  return sel;
 }

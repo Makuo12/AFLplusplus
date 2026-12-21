@@ -634,6 +634,14 @@ We add 4 byte for one u32 length field. */
 #define TRAP_DET_OFF 0
 #define TRAP_DET_PLAIN 1
 #define TRAP_DET_CRITICAL 2
+/* Critical styles: seed selection (trap_should_det_fuzz). The threshold
+   starts at 1/TRAP_DET_DIV of the first candidate's new-trap count and is
+   lowered by x0.75 after every TRAP_DET_DECAY_MIN minutes with no seed
+   selected. Time-based, not exec-based: trap targets can be slow.
+   Env: AFL_TRAP_DET_DIV, AFL_TRAP_DET_DECAY_MIN. */
+#define TRAP_DET_DIV 100
+#define TRAP_DET_DECAY_MIN 30
+
 /* critical_chunk: bytes after a critical byte that are marked with it. */
 #ifndef TRAP_CRIT_NEXT
   #define TRAP_CRIT_NEXT 8

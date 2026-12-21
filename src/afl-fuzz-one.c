@@ -327,6 +327,7 @@ u8 fuzz_one(afl_state_t *afl) {
   u64 havoc_queued = 0, orig_hit_cnt, new_hit_cnt = 0, prev_cksum, _prev_cksum;
   u8  trap_heavy = 0; /* trap mode: heavy entry?    */
   u8  trap_crit = 0;  /* trap: critical pass ran    */
+  u32 trap_det_items = 0; /* trap: queue size at det start */
   u32 trap_items_at_start = afl->queued_items;
   u32 splice_cycle = 0, perf_score = 100, orig_perf;
 
@@ -754,7 +755,11 @@ u8 fuzz_one(afl_state_t *afl) {
                      !afl->queue_cur->passed_det && !vp_skip_det_candidate &&
                      perf_score >= trap_det_min;
 
-    if (trap_det_ok && afl->trap_det_mode == TRAP_DET_CRITICAL) {
+    /* CRITICAL: only seeds picked by trap_should_det_fuzz() (MendelFuzz
+       rule); a seed whose critical pass already started keeps going. */
+    if (trap_det_ok && afl->trap_det_mode == TRAP_DET_CRITICAL &&
+        (afl->queue_cur->skipdet_e->skip_eff_map ||
+         trap_should_det_fuzz(afl, afl->queue_cur))) {
 
       /* CRITICAL: walking 8-bit flip over every byte marks the critical
          chunks; later stages only touch those (src/afl-fuzz-trap.c). */
@@ -833,6 +838,7 @@ u8 fuzz_one(afl_state_t *afl) {
   }
 
   doing_det = 1;
+  trap_det_items = afl->queued_items + afl->saved_crashes;
 
   /*********************************************
    * SIMPLE BITFLIP (+dictionary construction) *
@@ -2072,6 +2078,16 @@ skip_extras:
      in the .state/ directory. */
 
   if (!afl->queue_cur->passed_det) { mark_as_det_done(afl, afl->queue_cur); }
+
+  if (unlikely(trap_crit)) {
+    trap_det_log(afl, "detdone id=%u critical=%u execs=%llu secs=%llu finds=%u",
+                 afl->queue_cur->id, afl->queue_cur->skipdet_e->quick_eff_bytes,
+                 (unsigned long long)(afl->fsrv.total_execs -
+                                      afl->det_start_execs),
+                 (unsigned long long)(get_cur_time() - afl->det_start_time) /
+                     1000,
+                 (u32)(afl->queued_items + afl->saved_crashes - trap_det_items));
+  }
 
 custom_mutator_stage:
   /*******************
